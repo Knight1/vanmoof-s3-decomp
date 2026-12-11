@@ -107,7 +107,7 @@ after each burst. Finishes with `FUN_0800e32c` and `HAL_NVIC_SetPriority`/
 | (aux) | GPIOA **PA8** (0x100) | raised alongside CS in TxRxCpltCallback |
 | AFE INT / busy | GPIOC **PC13** (0x2000) | held high while converting; init polls it |
 | Wake pulse | GPIOB **PB2** (0x4) + **PB10** (0x400) | pulsed in `fedl5236_wakeup` |
-| TS-fault output | GPIOB **PB12** (0x1000) | raised then cleared on the power-down/halt path |
+| Self-power-down enable | GPIOB **PB12** (0x1000) | raised then cleared on the power-down/halt path; recoverable AFE `POWER_DOWN`, **not** the fuse heater — see `docs/fuse.md` |
 | Power-on handshake | GPIOA **PA11** (0x800) | init waits for it high before clearing PB12 |
 
 SPI HAL handle @ SRAM `0x20000634`; ms tick counter @ `0x20002614`; IWDG-kick
@@ -122,6 +122,11 @@ voltage `0x2000042c`, TS0/TS1 temps `0x20000219`/`0x2000021a`, current state
 `0x200005ac`, mode word `0x200006a0`.
 
 ### BMS fault register `0x20000410` (u16) — from `bms_periodic_update`
+
+> The **full protection reference** — every trip threshold (mV/mA), debounce,
+> recovery condition, routing/action, the alarm monitors, the boot temperature
+> gate, and the AFE-side protections — is in **`docs/protection-config.md`**.
+> The table below is the fault-register summary.
 
 The protection cascade debounces each fault into this bitfield. **The bit
 layout differs from batteryware** (there bit0=UVP1/bit2=OVP1/bit10=imbalance) —
@@ -318,3 +323,27 @@ FEDL5236 AFE (`FEDL5236_Initialize/Default_Setting/Zero_Current_Offset/
 Total_Voltage_Check/Process/Command_Write/Read_Data/PowerDown`), SOC/SOH/cycle
 telemetry, protections (COTP/CUTP/DOTP/DUTP/OV-2nd/MOS-failure), CHG/DSG
 calibration, shipping mode, AP/BL/Shadow image copy. AP id: `"\nI am VM-BATT AP\r"`.
+
+## Thermal fuse / self-control protector
+
+The PCB carries a thermal fuse with an integral heating element (a three-terminal
+self-control protector) as the irreversible last-resort cutoff. The firmware does
+**not** drive a heater output directly; the terminal protection record states
+`0x17` *MOS Failure* (welded main FET) and `0x18` *OV 2nd* (second-level
+over-voltage) only latch FETs off and log the event, while the physical fuse blow
+is left to the ML5236 / discrete secondary protector autonomously. Full trigger
+conditions, thresholds, and the source map are in **`docs/fuse.md`**.
+
+## LED bar / Extend_IO (`src/extend_io.c`)
+
+A 5-segment LED bar driven by an SPI I/O-expander that shares the FEDL5236 SPI
+bus (HAL handle `0x20000634`) with chip-select on **GPIOA PA8** (`0x100`). One
+byte per update, sent only when it changes (shadow `0x200006e5`). The output byte
+is `(mode bit12 → bit0) | (level & 0xfe)`: bits 7..3 are the five bar segments,
+bit2 the normal "display-on" marker, **bit1 the fault marker**, bit0 the
+bypass/recovery flag. SOC maps to `0xFC/0xF4/0xE4/0xC4/0x84/0x00`; every
+protection/fault state (**`7…0x1B` plus `0xFF`**) forces the all-on fault
+pattern **`0xFA`** (all five segments + bit1, no animation). It is recomputed on
+the slow tick of every state handler. Full byte-format table, per-state
+behaviour, charging animation, and the complete error pattern are in
+**`docs/led.md`**.
