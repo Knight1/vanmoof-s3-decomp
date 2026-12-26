@@ -3,6 +3,7 @@
 
 #include "uart.h"
 #include "util.h"
+#include "gpio.h"    /* GPIO_TypeDef, HAL_GPIO_DeInit */
 #include "panic.h"   /* Error_Handler */
 
 /* ---------------------------------------------------------------------------
@@ -38,11 +39,179 @@
 #define UART9_BASE    0x40011800u
 #define UART10_BASE   0x40011C00u
 
-/* MSP hooks and APB clock queries live in other HAL modules. */
-extern void     HAL_UART_MspInit(UART_HandleTypeDef *huart);    /* 0x080333C0 */
-extern void     HAL_UART_MspDeInit(UART_HandleTypeDef *huart);  /* 0x08033740 */
+/* APB clock queries live in the RCC HAL module. */
 extern uint32_t HAL_RCC_GetPCLK1Freq(void);                     /* 0x08027374 */
 extern uint32_t HAL_RCC_GetPCLK2Freq(void);                     /* 0x08027394 */
+
+/* ── Board Msp callbacks ─────────────────────────────────────────────────────
+ * OEM HAL_UART_MspInit 0x080333C0 / HAL_UART_MspDeInit 0x08033740 — the OEM
+ * board profile, not stock Cube. Both dispatch on huart->Instance in one fixed
+ * compare order (UART4, UART5, UART7, UART8, USART1, USART2, USART3, USART6).
+ * MspInit brings up the APB peripheral clock, the GPIO bank clock, the AF pad
+ * config and the NVIC line; MspDeInit drops the APB clock, returns the pads to
+ * their reset state via HAL_GPIO_DeInit, and disables the IRQ. Bank bases and
+ * the RCC clock-enable registers are the literal-pool words at 0x08033650…
+ * 0x08033890 (RCC 0x40023800, GPIOA…GPIOE). */
+
+#define RCC_AHB1ENR   (*(volatile uint32_t *)0x40023830u)   /* GPIO bank clocks */
+#define RCC_APB1ENR   (*(volatile uint32_t *)0x40023840u)
+#define RCC_APB2ENR    (*(volatile uint32_t *)0x40023844u)
+
+/* GPIO bank bases (AHB1), for the HAL_GPIO_DeInit leg of MspDeInit. */
+#define GPIOA ((GPIO_TypeDef *)0x40020000u)
+#define GPIOB ((GPIO_TypeDef *)0x40020400u)
+#define GPIOC ((GPIO_TypeDef *)0x40020800u)
+#define GPIOD ((GPIO_TypeDef *)0x40020C00u)
+#define GPIOE ((GPIO_TypeDef *)0x40021000u)
+
+/* CubeF4 GPIO_InitTypeDef as the OEM builds it on the stack — the five-field
+ * record HAL_GPIO_Init (0x080267D0) consumes. Mode 2 = AF push-pull,
+ * Pull 1 = pull-up (0 = none), Speed 3 = high. */
+struct gpio_af_init { uint32_t Pin, Mode, Pull, Speed, Alternate; };
+
+extern void HAL_GPIO_Init(void *GPIOx, struct gpio_af_init *init);         /* 0x080267D0 */
+extern void nvic_set_priority(int irq_n, uint32_t preempt, uint32_t sub); /* 0x08027078 */
+extern void nvic_enable_irq(int irq_n);                                    /* 0x080270E0 */
+extern void NVIC_DisableIRQ(int IRQn);                                     /* 0x080270FC */
+
+void HAL_UART_MspInit(UART_HandleTypeDef *huart)
+{
+    USART_TypeDef *inst = huart->Instance;
+    struct gpio_af_init gi;   /* every branch sets all five fields */
+    volatile uint32_t tmp;
+
+    if (inst == (USART_TypeDef *)0x40004C00u) {                       /* UART4 */
+        RCC_APB1ENR |= 0x80000u;      /* UART4EN */
+        tmp = RCC_APB1ENR & 0x80000u; /* CubeF4 clock-enable read-back delay */
+        RCC_AHB1ENR |= 0x1u;          /* GPIOAEN */
+        tmp = RCC_AHB1ENR & 0x1u;
+        (void)tmp;
+        gi.Pin = 0x3u;                /* PA0/PA1 */
+        gi.Mode = 2u; gi.Pull = 1u; gi.Speed = 3u; gi.Alternate = 8u;  /* AF8 */
+        HAL_GPIO_Init((void *)0x40020000u, &gi);   /* GPIOA */
+        nvic_set_priority(52, 0, 0);              /* UART4_IRQn */
+        nvic_enable_irq(52);
+    } else if (inst == (USART_TypeDef *)0x40005000u) {              /* UART5 */
+        RCC_APB1ENR |= 0x100000u;     /* UART5EN */
+        tmp = RCC_APB1ENR & 0x100000u;
+        RCC_AHB1ENR |= 0x2u;          /* GPIOBEN */
+        tmp = RCC_AHB1ENR & 0x2u;
+        (void)tmp;
+        gi.Pin = 0x3000u;             /* PB12/PB13 */
+        gi.Mode = 2u; gi.Pull = 1u; gi.Speed = 3u; gi.Alternate = 0xBu; /* AF11 */
+        HAL_GPIO_Init((void *)0x40020400u, &gi);   /* GPIOB */
+        nvic_set_priority(53, 0, 0);              /* UART5_IRQn */
+        nvic_enable_irq(53);
+    } else if (inst == (USART_TypeDef *)0x40007800u) {              /* UART7 */
+        RCC_APB1ENR |= 0x40000000u;   /* UART7EN */
+        tmp = RCC_APB1ENR & 0x40000000u;
+        RCC_AHB1ENR |= 0x10u;         /* GPIOEEN */
+        tmp = RCC_AHB1ENR & 0x10u;
+        (void)tmp;
+        gi.Pin = 0x180u;              /* PE7/PE8 */
+        gi.Mode = 2u; gi.Pull = 1u; gi.Speed = 3u; gi.Alternate = 8u;  /* AF8 */
+        HAL_GPIO_Init((void *)0x40021000u, &gi);   /* GPIOE */
+        nvic_set_priority(82, 0, 0);              /* UART7_IRQn */
+        nvic_enable_irq(82);
+    } else if (inst == (USART_TypeDef *)0x40007C00u) {              /* UART8 */
+        RCC_APB1ENR |= 0x80000000u;   /* UART8EN */
+        tmp = RCC_APB1ENR & 0x80000000u;
+        RCC_AHB1ENR |= 0x10u;         /* GPIOEEN */
+        tmp = RCC_AHB1ENR & 0x10u;
+        (void)tmp;
+        gi.Pin = 0x3u;                /* PE0/PE1 */
+        gi.Mode = 2u; gi.Pull = 1u; gi.Speed = 3u; gi.Alternate = 8u;  /* AF8 */
+        HAL_GPIO_Init((void *)0x40021000u, &gi);   /* GPIOE */
+        nvic_set_priority(83, 0, 0);              /* UART8_IRQn */
+        nvic_enable_irq(83);
+    } else if (inst == (USART_TypeDef *)0x40011000u) {              /* USART1 */
+        RCC_APB2ENR |= 0x10u;         /* USART1EN */
+        tmp = RCC_APB2ENR & 0x10u;
+        RCC_AHB1ENR |= 0x1u;          /* GPIOAEN */
+        tmp = RCC_AHB1ENR & 0x1u;
+        (void)tmp;
+        gi.Pin = 0x200u;              /* PA9 = USART1_TX */
+        gi.Mode = 2u; gi.Pull = 0u; gi.Speed = 3u; gi.Alternate = 7u;  /* AF7 */
+        HAL_GPIO_Init((void *)0x40020000u, &gi);   /* GPIOA */
+        gi.Pin = 0x400u;              /* PA10 = USART1_RX */
+        gi.Pull = 1u;
+        HAL_GPIO_Init((void *)0x40020000u, &gi);   /* GPIOA */
+        nvic_set_priority(37, 0, 0);              /* USART1_IRQn */
+        nvic_enable_irq(37);
+    } else if (inst == (USART_TypeDef *)0x40004400u) {              /* USART2 */
+        RCC_APB1ENR |= 0x20000u;      /* USART2EN */
+        tmp = RCC_APB1ENR & 0x20000u;
+        RCC_AHB1ENR |= 0x1u;          /* GPIOAEN */
+        tmp = RCC_AHB1ENR & 0x1u;
+        (void)tmp;
+        gi.Pin = 0xCu;                /* PA2/PA3 */
+        gi.Mode = 2u; gi.Pull = 0u; gi.Speed = 3u; gi.Alternate = 7u;  /* AF7 */
+        HAL_GPIO_Init((void *)0x40020000u, &gi);   /* GPIOA */
+        nvic_set_priority(38, 0, 0);              /* USART2_IRQn */
+        nvic_enable_irq(38);
+    } else if (inst == (USART_TypeDef *)0x40004800u) {              /* USART3 */
+        RCC_APB1ENR |= 0x40000u;      /* USART3EN */
+        tmp = RCC_APB1ENR & 0x40000u;
+        RCC_AHB1ENR |= 0x8u;          /* GPIODEN */
+        tmp = RCC_AHB1ENR & 0x8u;
+        (void)tmp;
+        gi.Pin = 0x300u;              /* PD8/PD9 */
+        gi.Mode = 2u; gi.Pull = 0u; gi.Speed = 3u; gi.Alternate = 7u;  /* AF7 */
+        HAL_GPIO_Init((void *)0x40020C00u, &gi);   /* GPIOD */
+        nvic_set_priority(39, 0, 0);              /* USART3_IRQn */
+        nvic_enable_irq(39);
+    } else if (inst == (USART_TypeDef *)0x40011400u) {              /* USART6 */
+        RCC_APB2ENR |= 0x20u;         /* USART6EN */
+        tmp = RCC_APB2ENR & 0x20u;
+        RCC_AHB1ENR |= 0x4u;          /* GPIOCEN */
+        tmp = RCC_AHB1ENR & 0x4u;
+        (void)tmp;
+        gi.Pin = 0xC0u;               /* PC6/PC7 */
+        gi.Mode = 2u; gi.Pull = 0u; gi.Speed = 3u; gi.Alternate = 8u;  /* AF8 */
+        HAL_GPIO_Init((void *)0x40020800u, &gi);   /* GPIOC */
+        nvic_set_priority(71, 0, 0);              /* USART6_IRQn */
+        nvic_enable_irq(71);
+    }
+}
+
+void HAL_UART_MspDeInit(UART_HandleTypeDef *huart)
+{
+    USART_TypeDef *inst = huart->Instance;
+
+    if (inst == (USART_TypeDef *)0x40004C00u) {                       /* UART4 */
+        RCC_APB1ENR &= ~0x80000u;
+        HAL_GPIO_DeInit(GPIOA, 0x3u);      /* PA0/PA1 */
+        NVIC_DisableIRQ(52);               /* UART4_IRQn */
+    } else if (inst == (USART_TypeDef *)0x40005000u) {              /* UART5 */
+        RCC_APB1ENR &= ~0x100000u;
+        HAL_GPIO_DeInit(GPIOB, 0x3000u);   /* PB12/PB13 */
+        NVIC_DisableIRQ(53);               /* UART5_IRQn */
+    } else if (inst == (USART_TypeDef *)0x40007800u) {              /* UART7 */
+        RCC_APB1ENR &= ~0x40000000u;
+        HAL_GPIO_DeInit(GPIOE, 0x180u);    /* PE7/PE8 */
+        NVIC_DisableIRQ(82);               /* UART7_IRQn */
+    } else if (inst == (USART_TypeDef *)0x40007C00u) {              /* UART8 */
+        RCC_APB1ENR &= ~0x80000000u;
+        HAL_GPIO_DeInit(GPIOE, 0x3u);      /* PE0/PE1 */
+        NVIC_DisableIRQ(83);               /* UART8_IRQn */
+    } else if (inst == (USART_TypeDef *)0x40011000u) {              /* USART1 */
+        RCC_APB2ENR &= ~0x10u;
+        HAL_GPIO_DeInit(GPIOA, 0x600u);    /* PA9/PA10 */
+        NVIC_DisableIRQ(37);               /* USART1_IRQn */
+    } else if (inst == (USART_TypeDef *)0x40004400u) {              /* USART2 */
+        RCC_APB1ENR &= ~0x20000u;
+        HAL_GPIO_DeInit(GPIOA, 0xCu);      /* PA2/PA3 */
+        NVIC_DisableIRQ(38);               /* USART2_IRQn */
+    } else if (inst == (USART_TypeDef *)0x40004800u) {              /* USART3 */
+        RCC_APB1ENR &= ~0x40000u;
+        HAL_GPIO_DeInit(GPIOD, 0x300u);    /* PD8/PD9 */
+        NVIC_DisableIRQ(39);               /* USART3_IRQn */
+    } else if (inst == (USART_TypeDef *)0x40011400u) {              /* USART6 */
+        RCC_APB2ENR &= ~0x20u;
+        HAL_GPIO_DeInit(GPIOC, 0xC0u);     /* PC6/PC7 */
+        NVIC_DisableIRQ(71);               /* USART6_IRQn */
+    }
+}
 
 /* Program BRR + the framing fields of CR1/CR2/CR3 from huart->Init.
  * OEM UART_SetConfig, 0x08026AF0. The OEM evaluates the BRR numerator

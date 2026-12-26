@@ -136,6 +136,12 @@ void usart1_io_table_install(void);
  * bind); `magic` (0x55AA5501) is unused. OEM log_console_subsystem_init 0x08043114. */
 void log_console_subsystem_init(uint32_t magic, void *app_ctx);
 
+/* Per-super-loop console pump (OEM 0x080371E8): keeps the `loop` timing fields and,
+ * while a `bledebug` (ctx+0x34C, UART8) or `gsmdebug` (ctx+0x34D, USART2) redirect is
+ * armed, bridges raw bytes between that link and the active console port; otherwise
+ * runs the line editor. The F4 magic sequence exits the passthrough. */
+void light_tick_update(void *ctx);
+
 /* `ver` console command — multi-line firmware/identity version dump (`args` unused).
  * OEM console_cmd_ver at 0x08040AE4. */
 void console_cmd_ver(const char *args);

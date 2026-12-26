@@ -291,7 +291,14 @@ until it falls below 200 mV. The AT channel is a dedicated UART (the SARA module
 from the individual init functions (named this pass). Clock tree (cold/warm):
 HSE + PLL (**M 6 / N 96 / P 2**), SYSCLK ← PLL, **FLASH_LATENCY_3**, VOS scale 1;
 cold uses the **LSI**, warm the **LSE** (RTC already running). `SCB->VTOR` is
-re-pointed to `0x08020200` as the first instruction of `main`.
+re-pointed to `0x08020200` as the first instruction of `main`. The HSE crystal
+is **12 MHz** (SYSCLK = 12/6·96/2 = **96 MHz**, consistent with the latency-3 /
+VOS-1 row) — confirmed by `system_sysclk_freq_get` (0x08027168)'s own frequency
+literals (12 MHz/16 MHz) and by the HCLK cache write of 96000000 to
+`SystemCoreClock` @`0x20000118`. The stock-HAL generation the OEM compiled
+against is **CubeF4 v1.25.2** — pinned empirically by the handle windows
+(TIM 0x40 / I2C 0x54 / DMA 0x60 / RTC 0x20 spacing; v1.27.1's TIM handle is
+0x48 and does not fit the OEM slots).
 
 | Peripheral | Base | Config | Init fn |
 | --- | --- | --- | --- |

@@ -63,6 +63,35 @@ typedef struct {
     uint32_t           EventCount;     /* 0x50 */
 } I2C_HandleTypeDef;
 
+/* ---------------------------------------------------------------------------
+ * CubeF4 DMA handle (stm32f4xx_hal_dma.c layout as compiled into this image).
+ * Only the fields the I2C MSP wiring programs are broken out; Lock and State
+ * are single bytes — the same pack the I2C handle's Lock/State/Mode triple
+ * shows above. The I2C1 TX stream handle lives in SRAM at 0x20009B58.
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    uint32_t Channel;              /* 0x00 — SxCR CHSEL (DMA_CHANNEL_0 = 0)      */
+    uint32_t Direction;            /* 0x04 — SxCR DIR (0x40 = memory->periph)    */
+    uint32_t PeripheralInc;        /* 0x08 */
+    uint32_t MemInc;               /* 0x0C (0x400 = MINC enable)                  */
+    uint32_t PeriphDataAlignment;  /* 0x10 */
+    uint32_t MemDataAlignment;     /* 0x14 */
+    uint32_t Mode;                 /* 0x18 (0 = normal)                           */
+    uint32_t Priority;             /* 0x1C */
+    uint32_t FIFOMode;              /* 0x20 (4 = enable; gates MemBurst/PeriphBurst) */
+    uint32_t FIFOThreshold;         /* 0x24 */
+    uint32_t MemBurst;              /* 0x28 */
+    uint32_t PeripheralBurst;       /* 0x2C */
+} DMA_InitTypeDef;
+
+typedef struct {
+    volatile uint32_t *Instance;    /* 0x00 — DMA stream register block base */
+    DMA_InitTypeDef      Init;      /* 0x04 */
+    uint8_t              Lock;      /* 0x34 */
+    uint8_t              State;     /* 0x35 */
+    void                *Parent;    /* 0x38 — owning handle (the I2C_Handle) */
+} DMA_HandleTypeDef;
+
 /* HAL_StatusTypeDef */
 #define HAL_OK        0
 #define HAL_ERROR     1
@@ -86,6 +115,16 @@ void i2c_handle_deinit(void);
 /* CubeF4 HAL entry points (OEM addresses in i2c.c). 0 = HAL_OK. */
 int HAL_I2C_Init(I2C_HandleTypeDef *hi2c);
 int HAL_I2C_DeInit(I2C_HandleTypeDef *hi2c);
+
+/* VanMoof board Msp callbacks fired by HAL_I2C_Init/DeInit, dispatched on
+ * hi2c->Instance (I2C1: PB6/PB7 + DMA1_Stream1 hdmatx wiring; I2C3: PC9/PA8).
+ * OEM 0x0803C69C / 0x0803C820. */
+void HAL_I2C_MspInit(I2C_HandleTypeDef *hi2c);
+void HAL_I2C_MspDeInit(I2C_HandleTypeDef *hi2c);
+
+/* Wait for the sensor-bus controller (handle 0x20009BB8, Instance I2C1) to
+ * clear SR2.BUSY, bounded ~50 ms. 0 = idle, 2 = still busy. OEM 0x0803C8A8. */
+int i2c2_wait_bus_idle(void);
 int HAL_I2C_Master_Transmit(I2C_HandleTypeDef *hi2c, uint16_t dev_addr,
                             uint8_t *data, uint16_t size, uint32_t timeout);
 int HAL_I2C_Master_Receive(I2C_HandleTypeDef *hi2c, uint16_t dev_addr,

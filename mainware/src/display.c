@@ -67,11 +67,11 @@ static const uint8_t s_glyph_blob[210] = {
 extern int  HAL_GPIO_WritePin();
 extern int  HAL_GPIO_ReadPin();
 extern int  HAL_GPIO_Init();
-extern int  FUN_08024760();   /* I2C2 blocking mem-write (CubeF4 HAL) */
-extern int  FUN_080248d8();   /* I2C2 blocking mem-read  (CubeF4 HAL) */
-extern int  FUN_08024bc0();   /* I2C2 DMA mem-write      (CubeF4 HAL) */
-extern int  FUN_0803c8a8();   /* I2C2 bus-busy check (0 = ok, 2 = busy) */
-extern int  FUN_0803c8d4();   /* I2C2 deinit */
+extern int  HAL_I2C_Master_Transmit();   /* I2C2 blocking mem-write (CubeF4 HAL) */
+extern int  HAL_I2C_Master_Receive();   /* I2C2 blocking mem-read  (CubeF4 HAL) */
+extern int HAL_I2C_Master_Transmit_DMA();  /* I2C2 DMA master-write (CubeF4 HAL stock) */
+extern int  i2c2_wait_bus_idle();   /* I2C2 bus-busy check (0 = ok, 2 = busy) */
+extern int  i2c_handle_deinit();   /* I2C2 deinit */
 extern int  telemetry_map_clamp();   /* clamp + linear range-scale */
 extern int  announce_records_reset();   /* shared announce/event-slot clear */
 extern int  i2c2_init();
@@ -583,7 +583,7 @@ void display_write_reg20_init(void)
     buf[0] = 0;
     buf[1] = 2;
     /* DAT_0803b26c = 0x20009BB8 = I2C2 device handle; dev=0x20; len=2; to=0x32 */
-    FUN_08024760((void *)0x20009BB8, 0x20, buf, 2, 0x32);
+    HAL_I2C_Master_Transmit((void *)0x20009BB8, 0x20, buf, 2, 0x32);
 }
 
 uint16_t display_send_init_cmd(void)
@@ -593,7 +593,7 @@ uint16_t display_send_init_cmd(void)
     buf[0] = 0;
     buf[1] = 1;
     /* DAT_0803b2ec = 0x20009BB8 = I2C2 device handle; dev=0x20; len=2; to=0x32 */
-    return (uint16_t)FUN_08024760((void *)0x20009BB8, 0x20, buf, 2, 0x32);
+    return (uint16_t)HAL_I2C_Master_Transmit((void *)0x20009BB8, 0x20, buf, 2, 0x32);
 }
 
 /* matrix_draw_level_bar @ 0x0803b2f0
@@ -710,32 +710,32 @@ int led_driver_panel_config(uint8_t addr)
 
     /* unlock command register */
     buf[0] = 0xfe; buf[1] = 0xc5;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     /* page select 4 (Function page) */
     buf[0] = 0xfd; buf[1] = 4;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     /* Function reg 0x00 = 0x41 (configuration) */
     buf[0] = 0; buf[1] = 0x41;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     /* Function reg 0x01 = 0x80 (global current control) */
     buf[0] = 1; buf[1] = 0x80;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     /* unlock command register */
     buf[0] = 0xfe; buf[1] = 0xc5;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     /* page select 2 (LED-control / scaling page) */
     buf[0] = 0xfd; buf[1] = 2;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     /*
@@ -745,17 +745,17 @@ int led_driver_panel_config(uint8_t addr)
      */
     memset(buf, 0xff, 0x97);
     buf[0] = 0;
-    rc = FUN_08024760(h, addr, buf, 0x97, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 0x97, 100);
     if (rc != 0) return 1;
 
     /* unlock command register */
     buf[0] = 0xfe; buf[1] = 0xc5;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     /* select page 0 (PWM page) and leave it active */
     buf[0] = 0xfd; buf[1] = 0;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     return 0;
@@ -896,7 +896,7 @@ void matrix_draw_level_bar_blink(int param_1)
  * driver half. 'addr' = I2C device address, 'val' = global current value.
  *
  * Sequence:
- *   0. bus busy check (FUN_0803c8a8): non-zero -> abort, return 2
+ *   0. bus busy check (i2c2_wait_bus_idle): non-zero -> abort, return 2
  *   1. unlock, select Function page 4
  *   2. Function reg 0x01 = val   (global current control)
  *   3. unlock, select page 0 (PWM) and leave it active
@@ -910,32 +910,32 @@ int led_driver_brightness_write(uint8_t addr, uint8_t val)
     uint8_t buf[2];
 
     /* I2C2 busy check: 0=ok, non-zero (2)=busy */
-    if (FUN_0803c8a8() != 0)
+    if (i2c2_wait_bus_idle() != 0)
         return 2;
 
     /* unlock command register */
     buf[0] = 0xfe; buf[1] = 0xc5;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     /* page select 4 (Function page) */
     buf[0] = 0xfd; buf[1] = 4;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     /* Function reg 0x01 = val (global current control / brightness) */
     buf[0] = 1; buf[1] = val;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     /* unlock command register */
     buf[0] = 0xfe; buf[1] = 0xc5;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     /* select page 0 (PWM page) and leave it active */
     buf[0] = 0xfd; buf[1] = 0;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     return 0;
@@ -1295,7 +1295,7 @@ uint32_t led_matrix_transmit_step(void)
         (*(void (**)(const char *))log_obj)(" ERR dsp freeze\r\n");
 
         /* tear down I2C2 and bit-bang a clock-recovery on the bus */
-        FUN_0803c8d4();   /* I2C2 deinit */
+        i2c_handle_deinit();   /* I2C2 deinit */
 
         pulses = 0;
 
@@ -1342,7 +1342,7 @@ uint32_t led_matrix_transmit_step(void)
 
     case 1:
         /* DMA-write half A (0x97 bytes) to left driver @ I2C addr 0x60 */
-        ret = (uint32_t)FUN_08024bc0((void *)0x20009bb8 /* I2C2 handle */,
+        ret = (uint32_t)HAL_I2C_Master_Transmit_DMA((void *)0x20009bb8 /* I2C2 handle */,
                                      0x60, g_disp, 0x97);
         g_disp[0x13c] = 0;       /* clear DMA-complete flag */
         g_disp[0x151] = 2;       /* -> wait for half A complete */
@@ -1360,7 +1360,7 @@ uint32_t led_matrix_transmit_step(void)
 
     case 3:
         /* DMA-write half B (0x97 bytes @ +0x98) to right driver @ I2C addr 0x66 */
-        ret = (uint32_t)FUN_08024bc0((void *)0x20009bb8 /* I2C2 handle */,
+        ret = (uint32_t)HAL_I2C_Master_Transmit_DMA((void *)0x20009bb8 /* I2C2 handle */,
                                      0x66, g_disp + 0x98, 0x97);
         g_disp[0x13c] = 0;       /* clear DMA-complete flag */
         g_disp[0x151] = 4;       /* -> wait for half B complete */
@@ -1749,7 +1749,7 @@ void led_driver_set_shipping_mode(uint8_t mode)
  * 'addr' = I2C device address.
  *
  * Sequence:
- *   0. bus busy check (FUN_0803c8a8): non-zero -> abort, return 2
+ *   0. bus busy check (i2c2_wait_bus_idle): non-zero -> abort, return 2
  *   1. unlock, select Function page 4
  *   2. Function reg 0x00 = 0x00  (configuration register: SSD=0 -> software shutdown)
  *
@@ -1762,22 +1762,22 @@ int led_driver_standby_write(uint8_t addr)
     uint8_t buf[2];
 
     /* I2C2 busy check: 0=ok, non-zero (2)=busy */
-    if (FUN_0803c8a8() != 0)
+    if (i2c2_wait_bus_idle() != 0)
         return 2;
 
     /* unlock command register */
     buf[0] = 0xfe; buf[1] = 0xc5;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     /* page select 4 (Function page) */
     buf[0] = 0xfd; buf[1] = 4;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     /* Function reg 0x00 = 0x00 -> software shutdown (standby) */
     buf[0] = 0; buf[1] = 0;
-    rc = FUN_08024760(h, addr, buf, 2, 100);
+    rc = HAL_I2C_Master_Transmit(h, addr, buf, 2, 100);
     if (rc != 0) return 1;
 
     return 0;

@@ -1851,19 +1851,19 @@ void exti4_app_hook(void)
     volatile uint8_t  *rec    = (volatile uint8_t *)0x200096D4u;    /* staged record */
     volatile uint32_t *htim10 = (volatile uint32_t *)0x20009A04u;   /* HTIM10 */
     volatile uint32_t *tim10  = (volatile uint32_t *)htim10[0];     /* HTIM10.Instance = TIM10 */
-    uint32_t cnt;
     uint32_t period;
 
     rec[0x24] = 1;                                    /* mark: an edge occurred */
 
     if (rec[0x25] == 0) {
-        /* --- hunting for the message preamble --- */
+        /* --- hunting for the message preamble. The OEM re-loads TIM10->CNT
+         * before every window bound (four separate loads), so each compare
+         * sees the counter a tick further on — keep the reloads. --- */
         if (HAL_GPIO_ReadPin((void *)0x40020800u, 0x10) == 0) {     /* PC4 low: restart the gap */
             tim10[0x24 / 4] = 0;                                    /* TIM10->CNT = 0 */
             return;
         }
-        cnt = tim10[0x24 / 4];                                      /* TIM10->CNT */
-        if (cnt >= 0xbc5u && cnt <= 0xe5fu) {                       /* preamble, leading bit = 0 */
+        if (tim10[0x24 / 4] > 0xbc4u && tim10[0x24 / 4] < 0xe60u) { /* preamble, leading bit = 0 */
             rec[0x25] = 1;
             rec[0x26] = 0;
             *(volatile uint32_t *)(rec + 0x14) = 0;
@@ -1871,7 +1871,8 @@ void exti4_app_hook(void)
             *(volatile uint32_t *)(rec + 0x1c) = 0;
             *(volatile uint32_t *)(rec + 0x20) = 0;
             tim10[0x24 / 4] = htim10[0xc / 4] - 0x682u;             /* CNT = Period - 1666 */
-        } else if (cnt > 0xeb1u && cnt < 0x11f5u) {                 /* preamble, leading bit = 1 */
+        } else if (tim10[0x24 / 4] > 0xeb1u &&
+                   tim10[0x24 / 4] <= 0x11f4u) {                    /* preamble, leading bit = 1 */
             rec[0x25] = 1;
             *(volatile uint32_t *)(rec + 0x14) = 0;
             *(volatile uint32_t *)(rec + 0x18) = 0;
@@ -1884,11 +1885,12 @@ void exti4_app_hook(void)
         return;
     }
 
-    /* --- receiving data bits --- */
+    /* --- receiving data bits (the OEM re-reads CNT between the two window
+     * bounds — a single shared load would shift the window edges) --- */
     period = htim10[0xc / 4];                                       /* HTIM10.Init.Period */
-    cnt    = tim10[0x24 / 4];                                       /* TIM10->CNT */
-    if (cnt > period - 999u && cnt < period - 0x29bu) {             /* mid-bit sample window */
-        tim10[0x24 / 4] = period - 0x373u;                         /* re-centre the counter */
+    if (tim10[0x24 / 4] > period - 999u &&
+        tim10[0x24 / 4] < period - 0x29bu) {                        /* mid-bit sample window */
+        tim10[0x24 / 4] = period - 0x373u;                          /* re-centre the counter */
         if (HAL_GPIO_ReadPin((void *)0x40020800u, 0x10) != 0) {     /* PC4 high -> bit = 1 */
             uint8_t idx = rec[0x26];
             rec[0x14 + (idx >> 3)] |= (uint8_t)(1u << (idx & 7));

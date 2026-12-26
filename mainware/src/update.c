@@ -100,9 +100,6 @@ extern void    batteryware_update_arm(void);
 extern int     modbus_bat_submit(const void *frame);
 extern int     bus_rx_byte_locked(uint32_t handle);
 
-/* ARM CMSIS data-synchronisation barrier (OEM helper at 0x08023304). */
-extern void DataSynchronizationBarrier(int opt);
-
 /* The handle/buffer bus_rx_byte_locked() reads from in state 0x10 (SRAM
  * 0x20000913 — passed by value as in the OEM). */
 #define BUS_RX_HANDLE  0x20000913u
@@ -648,9 +645,14 @@ void subsystem_update_sm(int param_1)
                     if (scheduler_slot_is_idle(slot[3]) != 0) {
                         g_log_func("NVICReset\r\n");
                         systick_delay(10);
-                        DataSynchronizationBarrier(0xf);
+                        /* OEM 0x08032060 / 0x08032072: inline `dsb sy` (bytes
+                         * BF F3 4F 8F) around the AIRCR write. Not a call:
+                         * the once-assumed "DataSynchronizationBarrier(0xf)"
+                         * helper was the dsb immediate 0xF mis-decoded, and
+                         * 0x08023304 is systick_delay (src/systick.c). */
+                        __asm volatile ("dsb sy" ::: "memory");
                         SCB_AIRCR = AIRCR_NVIC_RESET | (SCB_AIRCR & 0x700);
-                        DataSynchronizationBarrier(0xf);
+                        __asm volatile ("dsb sy" ::: "memory");
                         do {
                             /* spin until the reset takes effect */
                         } while (1);
@@ -812,4 +814,31 @@ void testmode_continue_state_10(int param_1)
     g_update_sm[0] = 0x10;
     testmode_command_dispatch(0);
     g_update_sm[0x19c] = (uint8_t)param_1;
+}
+
+/* maybe_ota_progress_all_low (OEM 0x08029A6C) — scan the six per-bin update-progress
+ * bytes at session-ctx +0x32C (reached through the pointer slot at 0x20000944,
+ * not the ctx argument the SM itself received). Every value 0..6 means the
+ * progress table is quiescent/valid (return 1 — status_process then resumes an
+ * interrupted OTA if ctx[0x32C] != 0). Any byte > 6 is an invalid code: the whole
+ * 6-byte table is zeroed (4-byte + 2-byte store, as at state 2) and
+ * "Invalid update table\r\n" is logged; return 0. The OEM scans all six bytes
+ * with no early break. */
+int maybe_ota_progress_all_low(void)
+{
+    uint8_t *ctx = *(uint8_t **)0x20000944u;
+    int all_low = 1;
+    int i;
+
+    for (i = 0; i < 6; i++) {
+        if (ctx[0x32c + i] > 6) {
+            all_low = 0;
+        }
+    }
+    if (all_low == 0) {
+        *(uint32_t *)(ctx + 0x32c) = 0;
+        *(uint16_t *)(ctx + 0x330) = 0;
+        g_log_func("Invalid update table\r\n");
+    }
+    return all_low;
 }

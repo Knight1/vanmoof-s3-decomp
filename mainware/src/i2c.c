@@ -1,11 +1,21 @@
 #include <stdint.h>
 
+#include "gpio.h"
 #include "i2c.h"
 #include "panic.h"
 #include "systick.h"
 
 /* I2C3 HAL handle in SRAM @ 0x20009B04 (also reached as g_eeprom_i2c_handle). */
 #define I2C3_HANDLE  ((I2C_HandleTypeDef *)0x20009B04u)
+
+/* DMA1 Stream1 HAL handle in SRAM @ 0x20009B58 — the TX stream the I2C MSP
+ * wiring below links to the I2C1-wired handle as its hdmatx. */
+#define I2C1_DMA_TX_HANDLE  ((DMA_HandleTypeDef *)0x20009B58u)
+
+/* RCC enable registers (RM0430 §6): AHB1 gates the GPIO banks, APB1 the I2C
+ * controllers. "0x40" off RCC's 0x40023800 base is APB1ENR. */
+#define RCC_AHB1ENR  (*(volatile uint32_t *)0x40023830u)
+#define RCC_APB1ENR  (*(volatile uint32_t *)0x40023840u)
 
 /* --- CR1 / SR1 / SR2 register bits ------------------------------------- */
 #define I2C_CR1_PE        0x0001u
@@ -61,10 +71,14 @@
 
 #define I2C_TIMEOUT_BUSY   25u   /* ms, fixed bus-free wait at transfer start */
 
-/* MSP + clock helpers live in other translation units. */
+/* HAL helpers living in other translation units. */
 extern uint32_t HAL_RCC_GetPCLK1Freq(void);   /* 0x08027374 */
-extern void     HAL_I2C_MspInit(I2C_HandleTypeDef *hi2c);    /* 0x0803C69C */
-extern void     HAL_I2C_MspDeInit(I2C_HandleTypeDef *hi2c);  /* 0x0803C820 */
+extern int  HAL_DMA_Init(DMA_HandleTypeDef *hdma);     /* 0x08022A1C */
+extern int  HAL_DMA_DeInit(DMA_HandleTypeDef *hdma);   /* 0x08022AE8 */
+extern void HAL_GPIO_Init(void *GPIOx, void *init);    /* 0x080267D0 */
+extern void nvic_set_priority(int32_t irq_n, uint32_t preempt, uint32_t sub); /* 0x08027078 */
+extern void nvic_enable_irq(int32_t irq_n);            /* 0x080270E0 */
+extern void NVIC_DisableIRQ(int irq_n);                 /* 0x080270FC */
 
 /* ----------------------------- flag waits ------------------------------ */
 
@@ -508,6 +522,121 @@ int HAL_I2C_DeInit(I2C_HandleTypeDef *hi2c)
     return HAL_OK;
 }
 
+/* ----------------------------- MSP callbacks ---------------------------- */
+
+/* CubeF4 GPIO init record as the OEM stack frame builds it: five 32-bit
+ * slots {Pin, Mode, Pull, Speed, Alternate}. */
+typedef struct {
+    uint32_t Pin;         /* 0x00 */
+    uint32_t Mode;        /* 0x04  0x12 = GPIO_MODE_AF_OD */
+    uint32_t Pull;        /* 0x08  1 = GPIO_PULLUP, 3 = very-high speed */
+    uint32_t Speed;       /* 0x0C */
+    uint32_t Alternate;   /* 0x10  4 = I2C alternate function */
+} gpio_init_record_t;
+
+/* VanMoof board I2C low-level bring-up (CubeF4 HAL_I2C_MspInit, OEM
+ * 0x0803C69C), dispatched on hi2c->Instance:
+ *   I2C1 (0x40005400) — GPIOB clock; PB6 (SCL) + PB7 (SDA) as AF4
+ *     open-drain, pulled up, very high speed; I2C1 clock; the DMA1_Stream1
+ *     handle (SRAM 0x20009B58, channel 0, memory->periph, MINC) is
+ *     initialised and linked as hi2c->hdmatx (its IRQ 12 is enabled once by
+ *     dma_controller_init); I2C1_EV/ER (31/32) enabled.
+ *   I2C3 (0x40005C00) — GPIOC + GPIOA clocks; PC9 (SDA) and PA8 (SCL) as
+ *     AF4 open-drain, pulled up, very high speed; I2C3 clock; I2C3_EV/ER
+ *     (72/73) enabled.
+ * Any other Instance is ignored (the OEM switch just falls through). */
+void HAL_I2C_MspInit(I2C_HandleTypeDef *hi2c)
+{
+    volatile uint32_t tmp;
+    gpio_init_record_t pins;
+
+    if (hi2c->Instance == (I2C_TypeDef *)0x40005400u) {          /* I2C1 */
+        RCC_AHB1ENR |= 2u;                    /* GPIOB clock */
+        tmp = RCC_AHB1ENR & 2u;                /* CubeF4 read-back after enable */
+
+        pins.Pin = 0xC0u;                      /* PB6 (SCL) | PB7 (SDA) */
+        pins.Mode = 0x12u;                     /* GPIO_MODE_AF_OD */
+        pins.Pull = 1u;                        /* GPIO_PULLUP */
+        pins.Speed = 3u;                       /* very high */
+        pins.Alternate = 4u;
+        HAL_GPIO_Init((void *)0x40020400u, &pins);              /* GPIOB */
+
+        RCC_APB1ENR |= 0x200000u;              /* I2C1 clock (bit 21) */
+        tmp = RCC_APB1ENR & 0x200000u;
+
+        {
+            DMA_HandleTypeDef *hdma = I2C1_DMA_TX_HANDLE;
+
+            hdma->Instance = (volatile uint32_t *)0x40026028u;   /* DMA1_Stream1 */
+            hdma->Init.Channel = 0u;            /* DMA_CHANNEL_0 */
+            hdma->Init.Direction = 0x40u;       /* DMA_MEMORY_TO_PERIPH (SxCR DIR) */
+            hdma->Init.PeripheralInc = 0u;
+            hdma->Init.MemInc = 0x400u;         /* DMA_MINC_ENABLE (SxCR MINC) */
+            hdma->Init.PeriphDataAlignment = 0u;
+            hdma->Init.MemDataAlignment = 0u;
+            hdma->Init.Mode = 0u;                /* DMA_NORMAL */
+            hdma->Init.Priority = 0u;            /* DMA_PRIORITY_LOW */
+            hdma->Init.FIFOMode = 0u;            /* DMA_FIFOMODE_DISABLE */
+            if (HAL_DMA_Init(hdma) != HAL_OK) {
+                Error_Handler();                 /* never returns */
+            }
+            hi2c->hdmatx = hdma;
+            hdma->Parent = hi2c;
+        }
+
+        nvic_set_priority(31, 0, 0);           /* I2C1_EV_IRQn */
+        nvic_enable_irq(31);
+        nvic_set_priority(32, 0, 0);           /* I2C1_ER_IRQn */
+        nvic_enable_irq(32);
+    } else if (hi2c->Instance == (I2C_TypeDef *)0x40005C00u) {  /* I2C3 */
+        RCC_AHB1ENR |= 4u;                     /* GPIOC clock */
+        tmp = RCC_AHB1ENR & 4u;
+        RCC_AHB1ENR |= 1u;                      /* GPIOA clock */
+        tmp = RCC_AHB1ENR & 1u;
+
+        pins.Pin = 0x200u;                      /* PC9 = I2C3_SDA */
+        pins.Mode = 0x12u;
+        pins.Pull = 1u;
+        pins.Speed = 3u;
+        pins.Alternate = 4u;
+        HAL_GPIO_Init((void *)0x40020800u, &pins);              /* GPIOC */
+
+        pins.Pin = 0x100u;                      /* PA8 = I2C3_SCL */
+        HAL_GPIO_Init((void *)0x40020000u, &pins);              /* GPIOA */
+
+        RCC_APB1ENR |= 0x800000u;              /* I2C3 clock (bit 23) */
+        tmp = RCC_APB1ENR & 0x800000u;
+
+        nvic_set_priority(72, 0, 0);           /* I2C3_EV_IRQn */
+        nvic_enable_irq(72);
+        nvic_set_priority(73, 0, 0);           /* I2C3_ER_IRQn */
+        nvic_enable_irq(73);
+    }
+    (void)tmp;
+}
+
+/* VanMoof board I2C low-level teardown (CubeF4 HAL_I2C_MspDeInit, OEM
+ * 0x0803C820): un-gates the controller clock, resets the two AF pins back to
+ * their reset state per port, tears the I2C1 TX DMA handle down, and masks
+ * the EV/ER interrupt lines. GPIO bank clocks are intentionally left on. */
+void HAL_I2C_MspDeInit(I2C_HandleTypeDef *hi2c)
+{
+    if (hi2c->Instance == (I2C_TypeDef *)0x40005400u) {          /* I2C1 */
+        RCC_APB1ENR &= ~0x200000u;             /* I2C1 clock off */
+        HAL_GPIO_DeInit((GPIO_TypeDef *)0x40020400u, 0x40u);     /* PB6 */
+        HAL_GPIO_DeInit((GPIO_TypeDef *)0x40020400u, 0x80u);     /* PB7 */
+        HAL_DMA_DeInit((DMA_HandleTypeDef *)hi2c->hdmatx);
+        NVIC_DisableIRQ(31);                   /* I2C1_EV_IRQn */
+        NVIC_DisableIRQ(32);                   /* I2C1_ER_IRQn */
+    } else if (hi2c->Instance == (I2C_TypeDef *)0x40005C00u) {  /* I2C3 */
+        RCC_APB1ENR &= ~0x800000u;             /* I2C3 clock off */
+        HAL_GPIO_DeInit((GPIO_TypeDef *)0x40020800u, 0x200u);    /* PC9 */
+        HAL_GPIO_DeInit((GPIO_TypeDef *)0x40020000u, 0x100u);    /* PA8 */
+        NVIC_DisableIRQ(72);                   /* I2C3_EV_IRQn */
+        NVIC_DisableIRQ(73);                   /* I2C3_ER_IRQn */
+    }
+}
+
 /* --------------------------- blocking transfers ------------------------ */
 
 int HAL_I2C_Master_Transmit(I2C_HandleTypeDef *hi2c, uint16_t dev_addr,
@@ -941,6 +1070,26 @@ void i2c2_init(void)
 void i2c_handle_deinit(void)
 {
     HAL_I2C_DeInit((I2C_HandleTypeDef *)0x20009BB8u);
+}
+
+/* Wait for the general-purpose sensor bus to go idle (OEM i2c2_wait_bus_idle,
+ * 0x0803C8A8): polls SR2.BUSY of the controller behind the 0x20009BB8 handle
+ * (wired to Instance I2C1 by i2c2_init — the "i2c2" name is the OEM misnomer
+ * for that handle, there is no I2C2 in this firmware) for up to 50 ms.
+ * Returns 0 when the bus is free, 2 when it is still busy after the timeout.
+ * Called by the lighting/display transfer path before each transaction:
+ * light_sensor_i2c_read, led_driver_brightness_write, led_driver_standby_write. */
+int i2c2_wait_bus_idle(void)
+{
+    uint32_t tickstart = systick_now();
+    I2C_HandleTypeDef *hi2c = (I2C_HandleTypeDef *)0x20009BB8u;
+
+    while ((hi2c->Instance->SR2 & 0x2u) != 0u) {   /* SR2 BUSY */
+        if (systick_now() > tickstart + 0x32u) {   /* 50 ms bound */
+            return 2;
+        }
+    }
+    return 0;
 }
 
 /* ── I2C transfer/error callbacks + diagnostic bus scan (cluster) ─────────── */

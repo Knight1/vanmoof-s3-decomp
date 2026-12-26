@@ -11,6 +11,11 @@
  * ringbuf_push_byte's status (1 = pushed, 0 = ring full). OEM 0x0803639C. */
 int bus_tx_enqueue_byte(uint8_t b);
 
+/* Enqueue `len` bytes into the UART4 TX ring one locked byte at a time; the
+ * length is a full 32-bit parameter but the OEM masks the countdown to 16
+ * bits. OEM 0x080363D4. */
+void bus_tx_enqueue_n(uint8_t *buf, uint32_t len);
+
 /* Locked single-byte RX from the UART4 RX ring into *out; implicitly returns
  * ringbuf_get_byte's status (1 = byte produced, 0 = ring empty). OEM 0x080363EC. */
 int bus_rx_byte_locked(uint8_t *out);

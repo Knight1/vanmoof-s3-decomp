@@ -1760,6 +1760,125 @@ void log_console_subsystem_init(uint32_t magic, void *app_ctx)
     console_io_table_install();
 }
 
+/* ===========================================================================
+ *  light_tick_update (OEM 0x080371E8) — the command-mode console bridge, pumped
+ *  from main's super-loop every iteration. Despite the OEM symbol name it drives
+ *  no lamps: it (a) keeps the super-loop statistics the `loop` console command
+ *  prints (ctx+0x358/0x35C/0x360), and (b) shuttles raw bytes between the console
+ *  port (via the g_log_func I/O table at 0x20009D98) and whichever debug link the
+ *  console last enabled — UART8, the CC2642 BLE-debug link (`bledebug`,
+ *  ctx+0x34C), or USART2, the u-blox modem AT channel (`gsmdebug`, ctx+0x34D).
+ *  With neither redirect armed it just runs the line editor. The "\x1b[14~" (F4)
+ *  magic on the console side exits either passthrough and restores the normal
+ *  I/O table.
+ * ======================================================================== */
+
+/* Console-bridge state block (OEM 0x20005E20): [0] + [4..8] are the magic-
+ * sequence ring (console_magic_sequence_match above); the u32s at +0xC/+0x10/
+ * +0x14 are the super-loop statistics (iterations since the last tick boundary,
+ * the 6000-tick window origin, the last tick boundary); the bytes at +0x18/+0x19
+ * latch that the bledebug/gsmdebug one-shot link init has run. */
+#define BRIDGE_STATE        ((volatile uint8_t *)0x20005E20u)
+#define BRIDGE_LOOP_ITERS   (*(volatile uint32_t *)(BRIDGE_STATE + 0x0Cu))
+#define BRIDGE_WINDOW_REF   (*(volatile uint32_t *)(BRIDGE_STATE + 0x10u))
+#define BRIDGE_LAST_TICK    (*(volatile uint32_t *)(BRIDGE_STATE + 0x14u))
+#define BRIDGE_BLE_ARMED    (BRIDGE_STATE[0x18])
+#define BRIDGE_GSM_ARMED    (BRIDGE_STATE[0x19])
+
+/* Cross-module byte transports the bridge shuttles between (OEM addresses). */
+extern int  modem_uart_rx_byte(char *out);   /* 0x08036144 — USART2 RX (modem.c) */
+extern int  modem_uart_putc(uint8_t b);       /* 0x080360F8 — USART2 TX (modem.c) */
+extern int  uart8_rx_byte(uint8_t *out);      /* 0x08036A70 — UART8 RX  (uart.c)  */
+extern int  uart8_tx_byte(uint8_t b);        /* 0x08036A38 — UART8 TX  (uart.c)  */
+extern void console_line_editor(void);        /* 0x080434F8 (console_edit.c)     */
+
+void light_tick_update(void *ctx_v)
+{
+    uint8_t      *ctx = ctx_v;
+    cmdmode_io_t *io  = (cmdmode_io_t *)0x20009d98u;
+    uint8_t       b;
+
+    /* Super-loop statistics: count iterations per systick boundary; each new
+     * boundary publishes the count (ctx+0x358), the peak count (ctx+0x360) and
+     * the worst boundary-to-boundary span (ctx+0x35C — re-zeroed whenever a
+     * fresh 6000-tick window opens). */
+    BRIDGE_LOOP_ITERS = BRIDGE_LOOP_ITERS + 1;
+    if (BRIDGE_WINDOW_REF == 0) {
+        BRIDGE_WINDOW_REF = systick_now();
+    }
+    if (BRIDGE_WINDOW_REF + 6000u == systick_now()) {
+        *(uint32_t *)(ctx + CTX_LOOP_MS) = 0;
+    }
+    if (systick_now() != BRIDGE_LAST_TICK) {
+        uint32_t iters = BRIDGE_LOOP_ITERS;
+
+        *(uint32_t *)(ctx + CTX_LOOP_LAST_US) = iters;
+        if (iters > *(uint32_t *)(ctx + CTX_LOOP_PEAK_US)) {
+            *(uint32_t *)(ctx + CTX_LOOP_PEAK_US) = iters;
+        }
+        if (*(uint32_t *)(ctx + CTX_LOOP_MS) < systick_now() - BRIDGE_LAST_TICK) {
+            *(uint32_t *)(ctx + CTX_LOOP_MS) = systick_now() - BRIDGE_LAST_TICK;
+        }
+        BRIDGE_LAST_TICK  = systick_now();
+        BRIDGE_LOOP_ITERS = 0;
+    }
+
+    if (ctx[CTX_REDIRECT_BLE] != 0) {
+        /* `bledebug`: console <-> UART8 (BLE-debug). PD7 is re-asserted every
+         * pass; the first pass swaps in the silent passthrough I/O table. */
+        HAL_GPIO_WritePin((void *)GPIOD_BASE, 0x80u, 1);
+        if (BRIDGE_BLE_ARMED == 0) {
+            BRIDGE_BLE_ARMED = 1;
+            console_passthrough_io_install();
+        }
+        if (uart8_rx_byte(&b) != 0) {
+            if (console_magic_sequence_match(b) == 0) {
+                console_activity_timer_rearm();
+                io->tx_byte(b);                 /* BLE link -> console */
+            } else {
+                BRIDGE_BLE_ARMED = 0;
+                ctx[CTX_REDIRECT_BLE] = 0;
+                console_io_table_install();
+            }
+        }
+        if (io->rx_byte(&b) != 0) {
+            uart8_tx_byte(b);                   /* console -> BLE link */
+        }
+    } else if (ctx[CTX_REDIRECT_GSM] != 0) {
+        /* `gsmdebug`: console <-> USART2 (modem AT channel). The first pass
+         * logs the banner, walks the modem power-up pins (resolved from the
+         * OEM literal pool: PB2 + PA15 high, PE6 + PB1 low, then a 10 ms PB0
+         * power-key pulse) and swaps in the silent passthrough I/O table. */
+        if (BRIDGE_GSM_ARMED == 0) {
+            io->printf("Modem powering on..\r\n");
+            BRIDGE_GSM_ARMED = 1;
+            HAL_GPIO_WritePin((void *)GPIOB_BASE, 0x04u,   1);
+            HAL_GPIO_WritePin((void *)GPIOA_BASE, 0x8000u, 1);
+            HAL_GPIO_WritePin((void *)GPIOE_BASE, 0x40u,   0);
+            HAL_GPIO_WritePin((void *)GPIOB_BASE, 0x02u,   0);
+            console_passthrough_io_install();
+            systick_delay(10);
+            HAL_GPIO_WritePin((void *)GPIOB_BASE, 0x01u, 1);
+            systick_delay(10);
+            HAL_GPIO_WritePin((void *)GPIOB_BASE, 0x01u, 0);
+        }
+        if (modem_uart_rx_byte((char *)&b) != 0) {
+            io->tx_byte(b);                     /* modem -> console */
+        }
+        if (io->rx_byte(&b) != 0) {
+            if (console_magic_sequence_match(b) != 0) {
+                BRIDGE_GSM_ARMED = 0;
+                ctx[CTX_REDIRECT_GSM] = 0;
+                console_io_table_install();
+            }
+            modem_uart_putc(b);                 /* console -> modem (the exit
+                                                   byte is still forwarded) */
+        }
+    } else {
+        console_line_editor();
+    }
+}
+
 /* console_cmd_ver (OEM 0x08040AE4) — the `ver` console command: a multi-line
  * firmware/identity dump. Each sub-firmware version is packed as bytes in a word
  * and split with shifts. Sources: app image header @0x08020004, boot header

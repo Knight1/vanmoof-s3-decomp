@@ -20,8 +20,6 @@ extern int HAL_I2C_IsDeviceReady(void *dev, uint16_t addr, uint32_t trials,
 extern void     HAL_GPIO_WritePin(void *GPIOx, uint16_t pin, int state);
 extern uint32_t supply_voltage_read(void);                                  /* supply/voltage read */
 extern int      hw_version_lookup(uint8_t *out_index);                    /* probe 16-entry table */
-extern uint32_t FUN_08024760(void *dev, uint8_t cmd, uint8_t *data,
-                             uint16_t len, uint32_t timeout);         /* bus TX engine */
 extern void    *g_amp_dev_ctx;   /* SRAM 0x20009B04 — amp device/transport handle */
 
 uint32_t amp_volume_brownout_apply(uint8_t *level)
@@ -47,7 +45,7 @@ uint32_t amp_volume_brownout_apply(uint8_t *level)
     }
 
     /* transmit the (possibly clamped) 1-byte level to the amp, cmd 0x96. */
-    return FUN_08024760(g_amp_dev_ctx, 0x96, level, 1, 0x32);
+    return HAL_I2C_Master_Transmit(g_amp_dev_ctx, 0x96, level, 1, 0x32);
 }
 
 /* audio_amp_init (OEM 0x08039174) — bring up the MAX9768 amplifier: write config

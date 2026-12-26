@@ -13,9 +13,10 @@
 #include "systick.h"
 
 /* Subsystem firmware-update mode (OEM: byte at SRAM 0x20000076 — offset +1 of
- * a small update-control block at 0x20000075). The idle/resting value is 2; a
- * request only takes hold from idle. */
-uint8_t g_update_mode;
+ * a small update-control block at 0x20000075). The idle/resting value is 2
+ * (the byte carries OEM .data image value 0x02, so it initializes, not bss);
+ * a request only takes hold from idle. */
+uint8_t g_update_mode = 2;
 
 /* Broadcast/announce dirty-flags block (OEM at SRAM 0x20000288). The two
  * channel request flags live at +5 and +6; the loop clears them after it has
@@ -294,15 +295,14 @@ uint8_t update_mode_get(void)
 /* Reset the request-context dual buffers + flags (OEM reset_dual_buffers_and_flags,
  * 0x0803B780): zero the two 0x96-byte buffers at g_request_ctx (0x20008230) +0x01
  * and +0x99, set the status byte at +0x132, then clear the +0x130/+0x131 flags. */
-extern void *FUN_08020ff4(void *dst, int val, unsigned int len);   /* memset */
 extern void  display_request_clear(void);                                   /* clears +0x130/+0x131 */
 
 void reset_dual_buffers_and_flags(void)
 {
     uint8_t *base = (uint8_t *)0x20008230u;
 
-    FUN_08020ff4(base + 0x01, 0, 0x96);
-    FUN_08020ff4(base + 0x99, 0, 0x96);
+    memset(base + 0x01, 0, 0x96);
+    memset(base + 0x99, 0, 0x96);
     *(volatile uint8_t *)(base + 0x132) = 1;
     display_request_clear();
 }
@@ -618,6 +618,20 @@ int state_flags_test(uint32_t low, uint32_t high)
     uint8_t *ctx = *(uint8_t **)0x20000944u;
     return (*(uint32_t *)(ctx + 0x3bc) & high) != 0 ||
            (*(uint32_t *)(ctx + 0x3b8) & low) != 0;
+}
+
+/* async_request_post / async_request_poll (OEM aliases of state_flags_set /
+ * state_flags_test at 0x0802A268 / 0x0802A28C — the Ghidra decompile shows
+ * byte-identical bodies). Kept as named wrappers so call sites keep the
+ * OEM-facing names the modem/BLE telemetry layers use. */
+void async_request_post(uint32_t low, uint32_t high)
+{
+    state_flags_set(low, high);
+}
+
+int async_request_poll(uint32_t low, uint32_t high)
+{
+    return state_flags_test(low, high);
 }
 
 /* app_ctx_ptr_set (OEM 0x08033964) — cache the session-context pointer at the

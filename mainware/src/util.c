@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdlib.h>   /* strtol — parse_leading_decimal */
 
 #include "util.h"
 
@@ -96,4 +97,36 @@ uint8_t telemetry_map_clamp(uint8_t v, uint32_t a, uint32_t b, int32_t c, int32_
         x = b;
     }
     return (uint8_t)((uint32_t)((d - c) * (int32_t)(x - a)) / (b - a) + (uint32_t)c);
+}
+
+/* Bounded string compare (OEM bounded_strncmp, 0x0802181C — the GNU word-at-a-
+ * time strncmp, sourced here in its behaviour-equivalent portable form). At most
+ * `n` bytes are compared, as unsigned chars, with an early exit when a NUL pair
+ * matches (0 returned). Returns 0 when the prefixes agree (n == 0 is equal),
+ * else the (unsigned char) difference of the first mismatching byte, a - b,
+ * positive when a > b. This is the tree's self-contained strncmp — the build
+ * is -nostdlib, so console_edit / modem / ble_read all bind to it. */
+int bounded_strncmp(const char *a, const char *b, unsigned int n)
+{
+    unsigned int i;
+
+    for (i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+
+        if (ca != cb) {
+            return (int)ca - (int)cb;
+        }
+        if (ca == '\0') {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* parse_leading_decimal (OEM 0x08020DDC): (int)strtol(s, NULL, 10) — a thin
+ * decimal-parse adapter over the newlib strtol (OEM 0x08021EAC). */
+int parse_leading_decimal(const char *s)
+{
+    return (int)strtol(s, (char **)0, 10);
 }

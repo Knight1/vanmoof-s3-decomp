@@ -4,11 +4,15 @@
 #include "rtc.h"
 #include "systick.h"   /* systick_now — wake-up timer disable poll timeout */
 #include "panic.h"     /* Error_Handler */
+#include "util.h"      /* bin_to_bcd / bcd_to_bin — BCD packing in the HAL bodies */
 
 /*
  * rtc.c — STM32 RTC <-> Unix-epoch helpers for the main controller.
  *
- * The HAL register I/O (HAL_RTC_Get/SetTime/Date) is kept as named externs; the
+ * The CubeF4 HAL register I/O for the four Get/SetTime/Date calls is
+ * reconstructed here from the OEM bodies (hal_rtc_set_time 0x08022F44,
+ * hal_rtc_set_date 0x08023042, hal_rtc_get_time 0x0802312E,
+ * hal_rtc_get_date 0x0802317E); the
  * calendar<->epoch date math (rtc_calendar_to_epoch / rtc_epoch_to_calendar) and
  * its leaf helpers (is_leap_year / days_in_year) are sourced here. The OEM emits
  * those converters with magic-reciprocal multiplies for the /60,/3600,/86400,/7
@@ -29,7 +33,10 @@
 typedef struct { uint8_t weekday, month, date, year; } rtc_date_bin_t;
 typedef struct {
     uint8_t  hours, minutes, seconds, time_format;
-    uint32_t pad[4];   /* SubSeconds / SecondFraction / DayLightSaving / StoreOperation */
+    uint32_t sub_seconds;      /* +0x04 SubSeconds (RTC_SSR)                 */
+    uint32_t second_fraction;  /* +0x08 PREDIV_S  (RTC_PRER & 0x7fff)        */
+    uint32_t day_light_saving; /* +0x0C ADD1H/SUB1H (RTC_CR bits 16/17)      */
+    uint32_t store_operation;  /* +0x10 BCK / store-op (RTC_CR bit 18, F413) */
 } rtc_time_bin_t;
 
 /* Days per month, [is_leap][month] — OEM table @ flash 0x0804F340 (0xC stride). */
@@ -38,13 +45,187 @@ static const uint8_t k_days_in_month[2][12] = {
     /* leap     */ { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 },
 };
 
-/* CubeF4 RTC HAL (RTC_FORMAT_BIN == 0). OEM: HAL_RTC_GetTime 0x0802312E,
- * HAL_RTC_GetDate 0x0802317E, HAL_RTC_SetDate 0x08023042, HAL_RTC_SetTime
- * 0x08022F44. All return 0 on success. */
-extern int hal_rtc_get_time(void *hrtc, void *stime, uint32_t fmt);
-extern int hal_rtc_get_date(void *hrtc, void *sdate, uint32_t fmt);
-extern int hal_rtc_set_date(void *hrtc, const void *sdate, uint32_t fmt);
-extern int hal_rtc_set_time(void *hrtc, const void *stime, uint32_t fmt);
+/* ── CubeF4 RTC HAL register-level bodies ──────────────────────────────────────
+ *
+ * RTC registers (hrtc->Instance = 0x40002800): TR +0x00, DR +0x04, CR +0x08,
+ * ISR +0x0C, PRER +0x10, WUTR +0x14, WPR +0x24, SSR +0x28. Handle fields:
+ * +0x00 Instance, +0x1C Lock, +0x1D State. format selector: 0 == BIN, else
+ * packed BCD. Return codes: 0 = OK, 1 = error, 2 = handle locked. */
+
+/* Two Cube HAL innards these bodies call, kept as externs (register-level,
+ * spinned against systick, OEM 0x08022E2E / 0x08022DFC): enter init mode
+ * (ISR = 0xFFFFFFFF, poll INITF bit 6 for <= 0x3e8 systick ticks) and wait for
+ * the shadow-register resync (clear ISR bits 5+7, poll RSF bit 5). Both return
+ * 0 on success, 3 on timeout. */
+
+/* hal_rtc_set_time (OEM 0x08022F44 — HAL_RTC_SetTime): pack hours/minutes/
+ * seconds (BIN -> BCD via bin_to_bcd, or raw packed BCD) into RTC_TR and
+ * write it through the CKP/CKS-unlock + init-mode sequence; 24 h mode (CR.FMT
+ * clear) forces the AM/PM byte to 0. DayLightSaving/StoreOperation (struct
+ * +0x0C/+0x10) are re-applied to CR after clearing bit 18. With BYPSHAD off
+ * (CR bit 5 clear) the shadow registers must resync before returning. */
+int hal_rtc_set_time(void *hrtc, void *time_in, uint32_t fmt)
+{
+    rtc_time_bin_t *stime = time_in;
+    uint8_t *h = (uint8_t *)hrtc;
+    volatile uint32_t *rtc = *(volatile uint32_t **)hrtc;   /* hrtc->Instance (RTC) */
+    uint32_t tr;
+    int st;
+
+    if (h[0x1c] == 1) {                 /* HAL_LOCKED */
+        return 2;
+    }
+    h[0x1c] = 1;                        /* lock */
+    h[0x1d] = 2;                        /* state = BUSY */
+
+    if ((rtc[2] & 0x40u) == 0) {        /* RTC_CR.FMT clear: 24 h forces AM */
+        stime->time_format = 0;
+    }
+    if (fmt == 0) {                     /* RTC_FORMAT_BIN */
+        tr = (((uint32_t)bin_to_bcd(stime->hours)) << 0x10)
+           | (((uint32_t)bin_to_bcd(stime->minutes)) << 8)
+           | ((uint32_t)bin_to_bcd(stime->seconds));
+    } else {                            /* RTC_FORMAT_BCD */
+        tr = (((uint32_t)stime->hours) << 0x10)
+           | (((uint32_t)stime->minutes) << 8)
+           | ((uint32_t)stime->seconds);
+    }
+    tr |= ((uint32_t)stime->time_format) << 0x10;   /* PM flag -> TR bit 22 */
+
+    rtc[9] = 0xca;                      /* RTC_WPR: disable write protection */
+    rtc[9] = 0x53;
+
+    st = hal_rtc_enter_init_mode(hrtc);
+    if (st == 0) {
+        rtc[0] = tr & 0x007f7f7fu;      /* RTC_TR, reserved bits masked */
+        rtc[2] &= ~0x40000u;            /* clear CR bit 18 (store operation) */
+        rtc[2] |= stime->day_light_saving | stime->store_operation;
+        rtc[3] &= ~0x80u;               /* RTC_ISR.INIT = 0 (exit init mode) */
+        if ((rtc[2] & 0x20u) == 0) {    /* BYPSHAD off: shadows must resync */
+            st = hal_rtc_wait_for_synchro(hrtc);
+        }
+    }
+    rtc[9] = 0xff;                      /* re-enable write protection */
+    if (st != 0) {
+        h[0x1d] = 4;                    /* state = ERROR */
+        h[0x1c] = 0;                    /* unlock */
+        return 1;
+    }
+    h[0x1d] = 1;                        /* state = READY */
+    h[0x1c] = 0;
+    return 0;
+}
+
+/* hal_rtc_set_date (OEM 0x08023042 — HAL_RTC_SetDate): pack weekday/month/
+ * date/year into RTC_DR (weekday on WDU, bits 15:13) and write it through the
+ * same unlock + init-mode + resync sequence as hal_rtc_set_time. In BIN mode a
+ * month with bit 4 set had its tens digit carried in that bit: fold to the
+ * decade (0x10..0x19 -> 0x0A..0x13) before the BCD pack. */
+int hal_rtc_set_date(void *hrtc, void *date_in, uint32_t fmt)
+{
+    rtc_date_bin_t *sdate = date_in;
+    uint8_t *h = (uint8_t *)hrtc;
+    volatile uint32_t *rtc = *(volatile uint32_t **)hrtc;   /* hrtc->Instance (RTC) */
+    uint32_t dr;
+    int st;
+
+    if (h[0x1c] == 1) {                 /* HAL_LOCKED */
+        return 2;
+    }
+    h[0x1c] = 1;                        /* lock */
+    h[0x1d] = 2;                        /* state = BUSY */
+
+    if (fmt == 0) {                     /* RTC_FORMAT_BIN */
+        if ((sdate->month & 0x10u) != 0) {
+            sdate->month = (uint8_t)((sdate->month & 0xefu) + 0x0au);
+        }
+        dr = (((uint32_t)bin_to_bcd(sdate->year)) << 0x10)
+           | (((uint32_t)bin_to_bcd(sdate->month)) << 8)
+           | ((uint32_t)bin_to_bcd(sdate->date))
+           | (((uint32_t)sdate->weekday) << 0x0d);
+    } else {                            /* RTC_FORMAT_BCD */
+        dr = (((uint32_t)sdate->year) << 0x10)
+           | (((uint32_t)sdate->month) << 8)
+           | ((uint32_t)sdate->date)
+           | (((uint32_t)sdate->weekday) << 0x0d);
+    }
+
+    rtc[9] = 0xca;                      /* RTC_WPR: disable write protection */
+    rtc[9] = 0x53;
+
+    st = hal_rtc_enter_init_mode(hrtc);
+    if (st == 0) {
+        rtc[1] = dr & 0x00ffff3fu;      /* RTC_DR, reserved bits masked */
+        rtc[3] &= ~0x80u;               /* RTC_ISR.INIT = 0 (exit init mode) */
+        if ((rtc[2] & 0x20u) == 0) {    /* BYPSHAD off: shadows must resync */
+            st = hal_rtc_wait_for_synchro(hrtc);
+        }
+    }
+    rtc[9] = 0xff;                      /* re-enable write protection */
+    if (st != 0) {
+        h[0x1d] = 4;                    /* state = ERROR */
+        h[0x1c] = 0;                    /* unlock */
+        return 1;
+    }
+    h[0x1d] = 1;                        /* state = READY */
+    h[0x1c] = 0;
+    return 0;
+}
+
+/* hal_rtc_get_time (OEM 0x0802312E — HAL_RTC_GetTime): read SubSeconds (SSR)
+ * and the synchronous prescaler (PRER & 0x7fff), then the shadow time TR;
+ * unpack hours/minutes/seconds (BCD-decoded in BIN mode) plus the CR.FMT
+ * parity byte (PM flag; 12 h mode only). Always returns 0. */
+int hal_rtc_get_time(void *hrtc, void *time_out, uint32_t fmt)
+{
+    rtc_time_bin_t *stime = time_out;
+    volatile uint32_t *rtc = *(volatile uint32_t **)hrtc;   /* hrtc->Instance (RTC) */
+    uint32_t tr;
+    uint8_t hours, minutes, seconds;
+
+    stime->sub_seconds = rtc[10];                 /* RTC_SSR */
+    stime->second_fraction = rtc[4] & 0x7fffu;    /* RTC_PRER: PREDIV_S */
+    tr = rtc[0];                                   /* RTC_TR (shadow) */
+    hours   = (uint8_t)((tr >> 0x10) & 0x3fu);     /* HT | HU */
+    minutes = (uint8_t)((tr >> 8) & 0x7fu);       /* MNT | MNU */
+    seconds = (uint8_t)(tr & 0x7fu);              /* ST | SU */
+    stime->hours = hours;
+    stime->minutes = minutes;
+    stime->seconds = seconds;
+    stime->time_format = (uint8_t)((tr >> 0x10) & 0x40u);   /* PM flag */
+    if (fmt == 0) {                     /* RTC_FORMAT_BIN */
+        stime->hours = bcd_to_bin(hours);
+        stime->minutes = bcd_to_bin(minutes);
+        stime->seconds = bcd_to_bin(seconds);
+    }
+    return 0;
+}
+
+/* hal_rtc_get_date (OEM 0x0802317E — HAL_RTC_GetDate): read the shadow date
+ * DR and unpack year/month/date (BCD-decoded in BIN mode); weekday (DR bits
+ * 15:13) is passed through raw. Always returns 0. */
+int hal_rtc_get_date(void *hrtc, void *date_out, uint32_t fmt)
+{
+    rtc_date_bin_t *sdate = date_out;
+    volatile uint32_t *rtc = *(volatile uint32_t **)hrtc;   /* hrtc->Instance (RTC) */
+    uint32_t dr;
+    uint8_t year, month, date;
+
+    dr = rtc[1];                               /* RTC_DR (shadow) */
+    year  = (uint8_t)((dr >> 0x10) & 0xffu);    /* YT | YU */
+    month = (uint8_t)((dr >> 8) & 0x1fu);      /* MT | MU */
+    date  = (uint8_t)(dr & 0x3fu);             /* DT | DU */
+    sdate->year = year;
+    sdate->month = month;
+    sdate->date = date;
+    sdate->weekday = (uint8_t)((dr >> 0x0d) & 7u);   /* WDU */
+    if (fmt == 0) {                             /* RTC_FORMAT_BIN */
+        sdate->year = bcd_to_bin(year);
+        sdate->month = bcd_to_bin(month);
+        sdate->date = bcd_to_bin(date);
+    }
+    return 0;
+}
 
 /* Gregorian leap-year predicate (OEM 0x08037F48): divisible by 4 and (not by 100
  * or by 400). The OEM strength-reduces the %100/%400 to the 0x51EB851F reciprocal. */
@@ -192,10 +373,10 @@ void rtc_set_from_unix_time(uint32_t epoch)
     time.minutes     = cal.minutes;
     time.seconds     = cal.seconds;
     time.time_format = 0;
-    time.pad[0] = 0;
-    time.pad[1] = 0;
-    time.pad[2] = 0;
-    time.pad[3] = 0;
+    time.sub_seconds = 0;
+    time.second_fraction = 0;
+    time.day_light_saving = 0;
+    time.store_operation = 0;
 
     if (hal_rtc_set_date(RTC_HANDLE, &date, 0) != 0) {
         g_log_func(" ERR set date\r\n");
@@ -258,9 +439,80 @@ void rtc_wakeup_event_cb(void)
     *(*(volatile uint32_t **)(0x20000094u + 0x24u)) = 1u;
 }
 
-/* HAL_RTCEx_SetWakeUpTimer_IT (OEM 0x08026EA0) — program RTC_WUTR + enable the
- * wake-up timer/interrupt; kept as a named extern (HAL core, body deferred). */
-extern int rtc_wakeup_timer_set(void *hrtc, uint16_t counter, uint32_t clock_sel);
+/* Spin budget for the WUTWF polls (dumped from 0x08026EC8): the OEM computes
+ * ((HCLK * 0x10624DD3) >> 43) * 1000 iterations straight from the HAL clock
+ * global at SRAM 0x20000118 (HCLK in Hz, written by rcc_clock_config). That
+ * magic reciprocal is (HCLK >> 5) / 1000 per iteration block — i.e. a ~1 s
+ * poll budget — but its exact umull/shift form is kept verbatim. */
+static uint32_t rtc_wut_spin_budget(void)
+{
+    uint32_t freq = *(volatile uint32_t *)0x20000118u;   /* HCLK [Hz] */
+    return ((uint32_t)(((uint64_t)freq * 0x10624dd3u) >> 43)) * 1000u;
+}
+
+/* rtc_wakeup_timer_set (OEM 0x08026EA0 — HAL_RTCEx_SetWakeUpTimer_IT): (re)arm
+ * the RTC wake-up timer with a raw spin-count timeout, unlike its disable twin
+ * which polls systick. If the timer is still running (CR.WUTE), first spin
+ * until WUTWF clears; stop it, spin until WUTWF sets; then program WUTR and
+ * the WUCKSEL clock source, clear WUTF, and enable WUTIE + WUTE. The EXTI
+ * line-22 route is unmasked in IMR and the trigger-select register at
+ * EXTI+0x08 on the way. Returns 0 = OK, 2 = handle locked, 3 = WUTWF timeout. */
+int rtc_wakeup_timer_set(void *hrtc, uint16_t counter, uint32_t clock_sel)
+{
+    uint8_t *h = (uint8_t *)hrtc;
+    volatile uint32_t *rtc = *(volatile uint32_t **)hrtc;   /* hrtc->Instance (RTC) */
+    volatile uint32_t *exti = (volatile uint32_t *)0x40013c00u;
+    uint32_t spins;
+
+    if (h[0x1c] == 1) {                 /* HAL_LOCKED */
+        return 2;
+    }
+    h[0x1c] = 1;                        /* lock */
+    h[0x1d] = 2;                        /* state = BUSY */
+    rtc[9] = 0xca;                      /* RTC_WPR: disable write protection */
+    rtc[9] = 0x53;
+
+    if ((rtc[2] & 0x400u) != 0) {       /* CR.WUTE set: timer still running */
+        spins = rtc_wut_spin_budget();
+        do {
+            if (spins == 0) {
+                rtc[9] = 0xff;          /* re-enable write protection */
+                h[0x1d] = 3;             /* state = TIMEOUT */
+                h[0x1c] = 0;             /* unlock */
+                return 3;
+            }
+            spins--;
+        } while ((rtc[3] & 4u) != 0);    /* RTC_ISR.WUTWF: wait for it to clear */
+    }
+
+    rtc[2] &= ~0x400u;                  /* CR.WUTE = 0 (stop wake-up timer) */
+    spins = rtc_wut_spin_budget();
+    do {
+        if (spins == 0) {
+            rtc[9] = 0xff;
+            h[0x1d] = 3;                /* state = TIMEOUT */
+            h[0x1c] = 0;
+            return 3;
+        }
+        spins--;
+    } while ((rtc[3] & 4u) == 0);       /* RTC_ISR.WUTWF: wait until writable */
+
+    rtc[5] = counter;                   /* RTC_WUTR */
+    rtc[2] &= ~7u;                      /* CR.WUCKSEL = 0 */
+    rtc[2] |= clock_sel;
+
+    exti[0] |= 0x400000u;                /* EXTI line 22: interrupt unmask (IMR) */
+    exti[2] |= 0x400000u;               /* ... and the trigger-select register */
+
+    rtc[3] = (rtc[3] & 0xffu) | 0xfffffb7fu;   /* clear WUTF (and INIT) */
+    rtc[2] |= 0x4000u;                  /* CR.WUTIE = 1 (unmask irq)  */
+    rtc[2] |= 0x400u;                   /* CR.WUTE  = 1 (start timer) */
+
+    rtc[9] = 0xff;                      /* re-enable write protection */
+    h[0x1d] = 1;                        /* state = READY */
+    h[0x1c] = 0;                        /* unlock */
+    return 0;
+}
 
 /* rtc_wakeup_timer_disable (OEM 0x08026FB0 — HAL_RTCEx_DeactivateWakeUpTimer):
  * unlock RTC write protection, clear RTC_CR.WUTE/WUTIE, then wait (≤1 s) for
@@ -318,4 +570,42 @@ void rtc_set_wakeup_seconds(uint16_t seconds)
 {
     rtc_wakeup_timer_disable(RTC_HANDLE);
     rtc_wakeup_timer_set(RTC_HANDLE, seconds, 4);
+}
+
+
+/* hal_rtc_enter_init_mode (OEM 0x08022E2E): enter the RTC calendar init
+ * window. If INITF is already up we're done; otherwise the OEM writes the
+ * ISR full-word (setting INIT, and with it the write-1-clear columns) and
+ * then spins until INITF rises, bounded by 1001 systick ticks. 0 on entry,
+ * 3 on timeout. */
+int hal_rtc_enter_init_mode(void *hrtc)
+{
+    volatile uint32_t *isr = &((volatile uint32_t *)*(void **)hrtc)[3];
+    if ((*isr & 0x40u) != 0) {
+        return 0;
+    }
+    *isr = 0xFFFFFFFFu;
+    uint32_t start = systick_now();
+    do {
+        if ((*isr & 0x40u) != 0) {
+            return 0;
+        }
+    } while (systick_now() - start < 0x3E9u);
+    return 3;
+}
+
+/* hal_rtc_wait_for_synchro (OEM 0x08022DFC): clear RSF (mask 0xFFFFFF5F —
+ * bit 5 only), then spin for the shadow-register resync flag, bounded by
+ * 1001 systick ticks. 0 on success, 3 on timeout. */
+int hal_rtc_wait_for_synchro(void *hrtc)
+{
+    volatile uint32_t *isr = &((volatile uint32_t *)*(void **)hrtc)[3];
+    *isr &= 0xFFFFFF5Fu;
+    uint32_t start = systick_now();
+    do {
+        if ((*isr & 0x20u) != 0) {
+            return 0;
+        }
+    } while (systick_now() - start < 0x3E9u);
+    return 3;
 }

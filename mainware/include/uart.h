@@ -77,6 +77,14 @@ typedef struct {
 int HAL_UART_Init(UART_HandleTypeDef *huart);
 int HAL_UART_DeInit(UART_HandleTypeDef *huart);
 
+/* Board Msp hooks (OEM 0x080333C0 / 0x08033740 — the OEM board profile, not
+ * stock Cube), invoked by the two entry points above. Dispatch on
+ * huart->Instance and wire up, per instance: the APB peripheral clock, the
+ * GPIO-AF pad config, and the NVIC line (deinit tears clock, pads, IRQ down
+ * in that order). */
+void HAL_UART_MspInit(UART_HandleTypeDef *huart);
+void HAL_UART_MspDeInit(UART_HandleTypeDef *huart);
+
 /* Per-port init wrappers (OEM 0x08033220..0x0803338C): populate the fixed handle
  * and HAL_UART_Init. USART1 console (115200) / USART2 GSM modem (115200) / USART3
  * inter-module Modbus bus (9600) / USART6 (38400) / UART4 (9600) / UART5

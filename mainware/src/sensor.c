@@ -431,8 +431,9 @@ void exti9_5_app_hook(void)
             *(uint16_t *)(st + 0x2c) = 0;
             (*(uint16_t *)(st + 0x34))++;
             if (*slot == SCHED_SLOT_NONE) {
-                *slot = scheduler_alloc();
-                scheduler_start(*slot, 1000, 0);
+                uint8_t armed = scheduler_alloc();   /* OEM stores r0, then passes it on */
+                *slot = armed;
+                scheduler_start(armed, 1000, 0);
             }
         }
     }

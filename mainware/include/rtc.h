@@ -45,7 +45,19 @@ void rtc_msp_init(void *hrtc);
  * polled by the super-loop. Called from rtc_wakeup_irq_handler. */
 void rtc_wakeup_event_cb(void);
 
+/* CubeF4 RTC HAL register-level bodies (src/rtc.c). The four calendar
+ * getters/setters take the RTC handle, an RTC_TimeTypeDef-/RTC_DateTypeDef-
+ * shaped struct ({hours,minutes,seconds,time_format,sub_seconds,
+ * second_fraction,day_light_saving,store_operation} with 32-bit tail fields /
+ * {weekday,month,date,year}) and a format selector (0 == RTC_FORMAT_BIN, else
+ * packed BCD). Return 0 = OK, 1 = error, 2 = handle locked. */
+int hal_rtc_set_time(void *hrtc, void *stime, uint32_t fmt);   /* 0x08022F44 */
+int hal_rtc_set_date(void *hrtc, void *sdate, uint32_t fmt);   /* 0x08023042 */
+int hal_rtc_get_time(void *hrtc, void *stime, uint32_t fmt);   /* 0x0802312E */
+int hal_rtc_get_date(void *hrtc, void *sdate, uint32_t fmt);   /* 0x0802317E */
+
 /* RTC wake-up timer (RTC_WKUP, NVIC IRQ 3 / EXTI line 22). */
+int rtc_wakeup_timer_set(void *hrtc, uint16_t counter, uint32_t clock_sel); /* 0x08026EA0 (HAL_IT arm) */
 void rtc_set_wakeup_seconds(uint16_t seconds);   /* 0x08038088 */
 int  rtc_wakeup_timer_disable(void *hrtc);        /* 0x08026FB0 (HAL deactivate) */
 void rtc_wakeup_irq_handler(void *hrtc);          /* 0x08027020 (HAL IRQ handler) */

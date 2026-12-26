@@ -3193,6 +3193,23 @@ void announce_records_reset(int flags)
     if (flags & 4) { rec[5] = 0; rec[2] = 0; }   /* machine C */
 }
 
+/* state_check_and_clear_step5 (OEM 0x0802993C) — poll-and-consume the announce
+ * state-table record: when its step byte [2] has reached 5, reset machine C
+ * (mask 4 — clears [2] and [5]) and return 1, else 0. status_process treats the
+ * 1 as a completed double-click (logs "Double click"); consuming the byte here
+ * makes the next poll report 0. */
+int state_check_and_clear_step5(void)
+{
+    char *rec;
+
+    state_table_ptr_get(&rec);
+    if ((uint8_t)rec[2] == 5) {
+        announce_records_reset(4);
+        return 1;
+    }
+    return 0;
+}
+
 /* Enter the display "announce" mode 4 (OEM display_announce_enter, 0x0802f16c) —
  * the sibling of app.c's enter_mode3_arm_show_timer (same 0x20000068 state block
  * and "ssp_show_tmr" 4000-tick timer). Save the current mode as "previous"

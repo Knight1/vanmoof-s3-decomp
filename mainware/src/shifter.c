@@ -92,7 +92,7 @@ extern int  state_table_ptr_get();           /* writes a record ptr to *out */
 extern void announce_records_reset();                   /* state-record reset(mask)    */
 extern uint8_t gpio_pc0_is_low(void);            /* manual-shift button state A */
 extern void usart3_init(void);                /* 0x08033358 */
-extern void hal_usart_reinit(void *handle);   /* 0x08026d5a */
+extern int  HAL_UART_DeInit(void *huart);     /* 0x08026d5a — the CubeF4 UART deinit */
 extern void obj_set_field34();                /* lighting/display teardown   */
 extern void obj_set_field38();
 extern void led_channel3_set_brightness();
@@ -965,10 +965,12 @@ void shifter_firmware_update_step(uint8_t *ctx)
  * ════════════════════════════════════════════════════════════════════════════
  */
 
-/* shifter_usart3_reinit @ 0x080338b4 — re-init/flush the USART3 bus device. */
+/* shifter_usart3_reinit @ 0x080338b4 — re-init/flush the USART3 bus device.
+ * A DeInit, despite the reinit name: parking the handle in HAL_UART_STATE_RESET
+ * makes the next HAL_UART_Init call re-run the Msp bring-up. */
 void shifter_usart3_reinit(void)
 {
-    hal_usart_reinit((void *)g_usart3_handle);
+    HAL_UART_DeInit((void *)g_usart3_handle);
 }
 
 /*

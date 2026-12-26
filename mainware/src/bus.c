@@ -85,6 +85,18 @@ int bus_tx_enqueue_byte(uint8_t b)
     return (int)rc;
 }
 
+/* Enqueue `len` bytes into the UART4 TX ring, one locked byte at a time
+ * (OEM bus_tx_enqueue_n, 0x080363D4). The length is a full 32-bit parameter
+ * but the OEM truncates the loop decrement to 16 bits (uxth) — the same
+ * 16-bit-countdown idiom uart7_write uses. */
+void bus_tx_enqueue_n(uint8_t *buf, uint32_t len)
+{
+    while (len != 0) {
+        bus_tx_enqueue_byte(*buf++);
+        len = (uint16_t)(len - 1);
+    }
+}
+
 /* Locked single-byte RX from the UART4 RX ring (OEM bus_rx_byte_locked,
  * 0x080363EC). */
 int bus_rx_byte_locked(uint8_t *out)

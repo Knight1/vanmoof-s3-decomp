@@ -35,4 +35,9 @@
 /* Application entry, called from Reset_Handler after SystemInit + the CRT. */
 int main(void);
 
+/* Cold/warm clock-tree bring-up (called from main, and from states.c's
+ * reboot-recovery path which re-runs the bring-up chain). */
+void boot_init_cold(void);
+void boot_init_warm(void);
+
 #endif

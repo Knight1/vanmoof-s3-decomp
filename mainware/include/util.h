@@ -39,4 +39,10 @@ uint32_t ringbuf_free_space(const ringbuf_t *rb);
  * OEM telemetry_map_clamp 0x0803a588 (BLE 0x5541 SoC scale, speed bar). */
 uint8_t telemetry_map_clamp(uint8_t v, uint32_t a, uint32_t b, int32_t c, int32_t d);
 
+/* Bounded string compare (newlib strncmp semantics): at most n bytes compared as
+ * unsigned chars, early exit at NUL; 0 == equal, else unsigned first-mismatch
+ * difference. OEM bounded_strncmp 0x0802181C — the tree's self-contained
+ * strncmp (console_edit / modem / ble_read call it; -nostdlib build). */
+int bounded_strncmp(const char *a, const char *b, unsigned int n);
+
 #endif

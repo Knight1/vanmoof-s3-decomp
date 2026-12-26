@@ -47,8 +47,8 @@ extern void  modem_uart_flush(void *buf);            /* 0x08036130 (USART2 puts)
 extern void  modem_at_response_copy(void *dst, int src); /* 0x0802F404              */
 
 /* Bounded byte compare (OEM 0x0802181C — the GNU word-at-a-time strncmp).
- * Returns 0 when the two buffers are equal over `n` bytes. */
-extern int   bounded_strncmp(const void *a, const void *b, unsigned int n);
+ * Returns 0 when the two buffers are equal over `n` bytes.
+ * Sourced in util.c (prototype comes with util.h, included above). */
 
 /* libc string helpers used by the AT response/command callbacks. */
 extern char *strstr(const char *hay, const char *needle);   /* 0x08021BDC (match ptr / NULL) */
@@ -61,7 +61,7 @@ extern unsigned int adc_read_vgsm(void);
 
 /* Post an asynchronous request onto the inter-module/event bus (OEM 0x0802A268).
  * The second argument is a region/event tag. */
-extern void async_request_post(unsigned int a, unsigned int tag);
+extern void async_request_post(uint32_t low, uint32_t high);  /* 0x0802A268 — state_flags_set alias */
 
 /* The console `ver` handler — prints the firmware version banner (OEM, named in
  * console.c but not sourced). sim_iccid_check calls it at the POWEROFF recycle. */
@@ -716,11 +716,10 @@ uint8_t modem_registration_get(void)
 
 /* modem_info_ready (0x0802AAE8): poll the bus for "modem info valid" (the parsed
  * ICCID/IMSI/IMEI are available). Returns 0 when ready. */
-extern int async_request_poll(unsigned int a, unsigned int tag,
-                              unsigned int c, unsigned int d, unsigned int e); /* 0x0802A28C */
+extern int async_request_poll(uint32_t low, uint32_t high);   /* 0x0802A28C — state_flags_test alias */
 int modem_info_ready(void)
 {
-    return async_request_poll(0, 0x7400000u, 0, 0, 0);
+    return async_request_poll(0, 0x7400000u);
 }
 
 /*
@@ -1425,6 +1424,19 @@ int sms_tracking_latch_once(void)
 uint8_t sms_tracking_get(void)
 {
     return SMS_TRACK_FLAG;
+}
+
+/* SMS info-tracking step byte (OEM SRAM 0x200000E5) — the *running* step of the
+ * SMS info-tracking state machine, not the one-shot latch above: the console
+ * `gsmstart` command zeroes it to restart the sequence. */
+#define SMS_INFO_STEP  (*(volatile uint8_t *)0x200000E5u)
+
+/* sms_track_state_get (OEM 0x0803CDFC) — read back the SMS info-tracking state
+ * machine's current step (zero-extended). states.c keeps the STANDBY wake timer
+ * ticking while it reports step 2. */
+int sms_track_state_get(void)
+{
+    return SMS_INFO_STEP;
 }
 
 /* ── inbound-SMS remote-command interpreter (the SMS half of the anti-theft

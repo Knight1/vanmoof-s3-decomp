@@ -58,9 +58,73 @@ g_pfnVectors:
     .word   0                       /* 13 reserved */
     .word   PendSV_Handler          /* 14 */
     .word   SysTick_Handler         /* 15 */
+#ifdef MAINWARE_STANDALONE
+    /* STANDALONE: the 25 OEM-occupied external-IRQ slots route to the
+     * vectors.c trampolines; the rest stay on Default_Handler. Slot index
+     * == 16 + IRQ number (verified against the OEM table at 0x08020200). */
+    .rept   3                       /* 16..18 IRQ 0..2   */
+    .word   Default_Handler
+    .endr
+    .word   RTC_WKUP_IRQHandler     /* 19  IRQ 3  RTC wake-up timer */
+    .rept   2                       /* 20..21 IRQ 4..5   */
+    .word   Default_Handler
+    .endr
+    .word   EXTI0_IRQHandler         /* 22  IRQ 6  */
+    .word   EXTI1_IRQHandler         /* 23  IRQ 7  */
+    .word   EXTI2_IRQHandler         /* 24  IRQ 8  */
+    .word   EXTI3_IRQHandler         /* 25  IRQ 9  */
+    .word   EXTI4_IRQHandler         /* 26  IRQ 10 announce RX (PC4) */
+    .rept   1                       /* 27  IRQ 11  */
+    .word   Default_Handler
+    .endr
+    .word   DMA1_Stream1_IRQHandler /* 28  IRQ 12 display I2C1 TX DMA */
+    .rept   10                      /* 29..38 IRQ 13..22 */
+    .word   Default_Handler
+    .endr
+    .word   EXTI9_5_IRQHandler       /* 39  IRQ 23 wheel pulse (EXTI5/8) */
+    .rept   1                       /* 40  IRQ 24 */
+    .word   Default_Handler
+    .endr
+    .word   TIM1_UP_TIM10_IRQHandler /* 41  IRQ 25 TIM1 update + TIM10 */
+    .rept   5                       /* 42..46 IRQ 26..30 */
+    .word   Default_Handler
+    .endr
+    .word   I2C1_EV_IRQHandler      /* 47  IRQ 31 display bus events */
+    .word   I2C1_ER_IRQHandler      /* 48  IRQ 32 display bus errors */
+    .rept   4                       /* 49..52 IRQ 33..36 */
+    .word   Default_Handler
+    .endr
+    .word   USART1_IRQHandler        /* 53  IRQ 37 console port 2 */
+    .word   USART2_IRQHandler        /* 54  IRQ 38 GSM modem */
+    .word   USART3_IRQHandler        /* 55  IRQ 39 eShifter Modbus */
+    .word   EXTI15_10_IRQHandler     /* 56  IRQ 40 matrix vsync (EXTI10) */
+    .rept   11                      /* 57..67 IRQ 41..51 */
+    .word   Default_Handler
+    .endr
+    .word   UART4_IRQHandler         /* 68  IRQ 52 BMS Modbus bus */
+    .word   UART5_IRQHandler         /* 69  IRQ 53 BLE data link */
+    .word   TIM6_DAC_IRQHandler      /* 70  IRQ 54 scheduler/sampling */
+    .word   TIM7_IRQHandler          /* 71  IRQ 55 wheel timeout */
+    .word   DMA2_Stream0_IRQHandler  /* 72  IRQ 56 ADC DMA (I2C3 side) */
+    .rept   14                      /* 73..86 IRQ 57..70 */
+    .word   Default_Handler
+    .endr
+    .word   USART6_IRQHandler        /* 87  IRQ 71 inter-module SSPM bus */
+    .word   I2C3_EV_IRQHandler      /* 88  IRQ 72 EEPROM/LIS3DH bus */
+    .word   I2C3_ER_IRQHandler      /* 89  IRQ 73 */
+    .rept   8                       /* 90..97 IRQ 74..81 */
+    .word   Default_Handler
+    .endr
+    .word   UART7_IRQHandler         /* 98  IRQ 82 ES3 console */
+    .word   UART8_IRQHandler         /* 99  IRQ 83 BLE-debug link */
+    .rept   28                      /* 100..127 IRQ 84..111 unused */
+    .word   Default_Handler
+    .endr
+#else
     .rept   112                     /* 16..127 external IRQs (undecoded) */
     .word   Default_Handler
     .endr
+#endif
     .size   g_pfnVectors, .-g_pfnVectors
 
 /* ---------------------------------------------------------------------------
@@ -96,8 +160,43 @@ LoopZeroBss:
     cmp     r2, r3
     bcc     ZeroBss
 
-    /* Paint [_ebss, _estack) with 0x0000000E — the OEM's free-RAM/stack fill. */
+#ifdef MAINWARE_STANDALONE
+    /* STANDALONE: the .newstate window (leftover/new runtime state, above the
+     * SRAM log at 0x2004FC04) sits OUTSIDE the OEM windows — copy its .data
+     * image and zero its .bss here, before the OEM paint loop. */
+    ldr     r0, =_sd2
+    ldr     r3, =_ed2
+    cmp     r0, r3
+    beq     NoNewData
+    ldr     r1, =_sid2
+    movs    r2, #0
+LoopCopyNewData:
+    ldr     r4, [r1, r2]
+    str     r4, [r0, r2]
+    adds    r2, r2, #4
+    adds    r4, r0, r2
+    cmp     r4, r3
+    bcc     LoopCopyNewData
+NoNewData:
+    ldr     r2, =_sb2
+    b       LoopZeroNewBss
+ZeroNewBss:
+    movs    r3, #0
+    str     r3, [r2], #4
+LoopZeroNewBss:
+    ldr     r3, =_eb2
+    cmp     r2, r3
+    bcc     ZeroNewBss
+#endif
+
+    /* Paint the free RAM with 0x0000000E — the OEM's free-RAM/stack fill.
+     * OEM paints from _ebss; STANDALONE paints from _paint_start (above the
+     * new-state window: newlib statics + malloc arena + new globals). */
+#ifdef MAINWARE_STANDALONE
+    ldr     r2, =_paint_start
+#else
     ldr     r2, =_ebss
+#endif
     ldr     r4, =_estack
     movs    r3, #0x0E
     b       LoopFill
@@ -141,15 +240,18 @@ reset_region_empty_stub:
     .size   reset_region_empty_stub, .-reset_region_empty_stub
 
 /* ---------------------------------------------------------------------------
- * Link entry + placeholders so the partial tree links:
+ * Link entry + placeholders so the default (faithful-check) build links:
  *   main             — the real super-loop is sourced in src/main.c (OEM
  *                      0x0803DEA8) but defined __attribute__((weak)) there, so
- *                      this STRONG spin-stub remains the link target while ~70
- *                      of main's callees are still unsourced (the closure isn't
- *                      ready to root). When it is, drop this stub and flip
- *                      src/main.c's main to strong so `bl main` runs the loop.
- *   __libc_init_array— newlib CRT (vendor-stock); empty until libc is linked.
+ *                      this STRONG spin-stub remains the link target while main's
+ *                      callee closure still has extern gaps. The STANDALONE
+ *                      build (-DMAINWARE_STANDALONE, `make standalone`) drops
+ *                      this stub and compiles src/main.c's main strong, rooting
+ *                      the whole application graph.
+ *   __libc_init_array— newlib CRT (vendor-stock); empty until libc is linked,
+ *                      which the standalone build does.
  * ------------------------------------------------------------------------- */
+#ifndef MAINWARE_STANDALONE
     .section .text.main_stub,"ax",%progbits
     .global main
     .type   main, %function
@@ -163,3 +265,4 @@ main:
 __libc_init_array:
     bx      lr
     .size   __libc_init_array, .-__libc_init_array
+#endif /* !MAINWARE_STANDALONE */

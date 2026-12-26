@@ -18,9 +18,9 @@
  * (startup_stm32f413.S) still binds `bl main` to the *strong* spin-stub in
  * startup, so this real super-loop is compiled + warning-checked but link-
  * discarded, exactly like every other sourced-but-not-yet-rooted module
- * (update.c, ble.c, modem.c, status_process). The whole call-graph closure of
- * main (~70 callees) is not yet sourced; once it is, flip this `main` to strong
- * and drop the startup stub to root the graph (see docs/progress.md).
+ * (update.c, ble.c, modem.c, status_process). The STANDALONE build
+ * (-DMAINWARE_STANDALONE) drops the startup stub and compiles this `main`
+ * strong, rooting the whole application graph (see docs/standalone.md).
  */
 
 #include <stdint.h>
@@ -184,8 +184,8 @@ struct boot_state_tail { uint8_t bytes[0x2C]; };   /* ctx[0x320..0x34B] = 11 wor
 extern unsigned save_state_record_to_eeprom(uint32_t a, uint32_t b, uint32_t c,
                                             uint32_t d, struct boot_state_tail tail); /* 0x0803E2CC */
 
-static void boot_init_cold(void);
-static void boot_init_warm(void);
+void boot_init_cold(void);
+void boot_init_warm(void);
 static void mainware_boot_init_sequence(uint8_t *ctx);
 
 /* ─────────────────────────────────────────────────────────────────────────
@@ -194,7 +194,7 @@ static void mainware_boot_init_sequence(uint8_t *ctx);
  * cold path uses the LSI (RTC not yet running); the warm path uses the LSE that
  * already survived the soft reset. PLL: HSE/6 ×96 /2 (SYSCLK), HSE-sourced.
  * ───────────────────────────────────────────────────────────────────────── */
-static void boot_init_cold(void)
+void boot_init_cold(void)
 {
     rcc_osc_init_t osc;
     rcc_clk_init_t clk;
@@ -237,7 +237,7 @@ static void boot_init_cold(void)
     }
 }
 
-static void boot_init_warm(void)
+void boot_init_warm(void)
 {
     rcc_osc_init_t osc;
     rcc_clk_init_t clk;
@@ -508,7 +508,11 @@ static void mainware_boot_init_sequence(uint8_t *ctx)
  * Application entry + super-loop (OEM `main`, 0x0803DEA8). See the LINK NOTE
  * at the top of this file for why this is declared weak.
  * ───────────────────────────────────────────────────────────────────────── */
+#ifdef MAINWARE_STANDALONE
+int main(void)                 /* strong — the standalone build's root */
+#else
 __attribute__((weak)) int main(void)
+#endif
 {
     uint8_t *ctx = (uint8_t *)G_APP_CTX_ADDR;
 

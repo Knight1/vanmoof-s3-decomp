@@ -31,9 +31,9 @@
 #define I2C2_DEV  0x20009BB8u           /* shared I2C2 device handle */
 
 /* cross-module leaf helpers (K&R: gc-section out; sidestep signature clashes). */
-extern int FUN_08024760();          /* I2C2 blocking mem-write (HAL) */
-extern int FUN_080248d8();          /* I2C2 blocking mem-read  (HAL) */
-extern int FUN_0803c8a8();          /* I2C2 bus-busy check (0 = ok, 2 = busy) */
+extern int HAL_I2C_Master_Transmit();          /* I2C2 blocking mem-write (HAL) */
+extern int HAL_I2C_Master_Receive();          /* I2C2 blocking mem-read  (HAL) */
+extern int i2c2_wait_bus_idle();          /* I2C2 bus-busy check (0 = ok, 2 = busy) */
 extern int state_flags_set();
 extern int state_flags_clear();
 extern int power_state_get_clamped();
@@ -377,11 +377,11 @@ uint8_t light_sensor_i2c_read(uint16_t *out)
     uint8_t status;
     uint8_t buf[4]; /* matches Ghidra local_1c[4] (undefined2[4]); only [0],[1] used */
 
-    if (FUN_0803c8a8() == 0) {
+    if (i2c2_wait_bus_idle() == 0) {
         void *h = (void *)I2C2_DEV; /* 0x20009BB8 */
         buf[0] = 0x50;
-        status  = (uint8_t)FUN_08024760(h, 0x20, buf, 1, 0x32); /* write reg pointer */
-        status |= (uint8_t)FUN_080248d8(h, 0x20, buf, 2, 0x32); /* read 2 data bytes */
+        status  = (uint8_t)HAL_I2C_Master_Transmit(h, 0x20, buf, 1, 0x32); /* write reg pointer */
+        status |= (uint8_t)HAL_I2C_Master_Receive(h, 0x20, buf, 2, 0x32); /* read 2 data bytes */
         *out = (uint16_t)(buf[0] | ((uint16_t)buf[1] << 8));
     } else {
         status = 2; /* bus busy */
